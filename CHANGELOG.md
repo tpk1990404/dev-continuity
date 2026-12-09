@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.10.0 — 2026-12-09
+
+- Opt-in format 9: bounded content-addressed note blocks; active IDs and paginated recall preserved; no 95% handoff cap after migration.
+- Retain newly registered source slices before publishing format 9 state.
+- Bind recovery to the authoritative project entry; changed/paused entries block executing stale next and handoff readiness.
+- Stage acknowledgement binds delivery/instruction context rather than timestamp alone; clarify proactive safe-boundary handoff.
+- Old reservations stay on their original policy; old readers reject format 9; downgrade never rewinds progress.
+- Require a bound active recovery entry and matching stage acknowledgement for new format-9 handoffs; retain these checks through release/accept. Existing reservations finish their frozen policy. Missing handoff readiness does not block ordinary saves or otherwise-valid forward exports.
+- Installing does not migrate live project memory. Real chat acceptance remains separate from protocol simulation.
+
 ## 1.9.1 — 2026-11-17
 
 - Resolve relative source anchors within the supplied project, including containment checks; never fall back to the caller's working directory. Preserve explicit absolute sources, standalone source reads and hash-checked retained slices.

@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Continuity regression tests
-        run: python -X utf8 -B -m unittest discover -s dev-continuity/scripts -p test_continuity.py
+        run: python -X utf8 -B -m unittest discover -s dev-continuity/scripts -p "test_*.py"
       - name: Installer isolation and rollback
         run: python -X utf8 -B -m unittest discover -s . -p test_install.py
       - name: Released-version interoperability

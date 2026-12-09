@@ -15,12 +15,13 @@ import time
 import uuid
 
 LEGACY_VERSION = 7  # Highest format understood by v1.8.3.
-VERSION = 8
-SKILL_VERSION = "1.9.1"
+VERSION = 9
+SKILL_VERSION = "1.10.0"
 MAX_NOTE = 48 * 1024
 TAIL = 256 * 1024
 MAX_USAGE_SCAN = 8 * 1024 * 1024
 MAX_SOURCE = 16 * 1024
+MAX_BLOCKS = 512
 REVIEW_SECTIONS = ["goal", "progress", "decisions", "evidence", "next"]
 SECRET_PATTERN = r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|\b(?:sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
 
@@ -108,11 +109,38 @@ def load(project, task, revision=None):
     require(type(value.get("version")) is int and 1 <= value["version"] <= VERSION
             and value["project"] == str(root) and value["task"] == task, "checkpoint belongs to another project/task/version")
     require(not current or not value.get("archive_only"), "archive snapshot cannot be the current checkpoint")
+    if value["version"] == 9:
+        refs = value.pop("note_blocks")
+        require(isinstance(refs, list) and 0 < len(refs) <= MAX_BLOCKS, "invalid note blocks")
+        chunks = []
+        for ref in refs:
+            require(isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{64}", ref), "invalid block hash")
+            with (directory / "blocks" / (ref + ".bin")).open("rb") as stream:
+                chunk = stream.read(MAX_NOTE + 1)
+            require(len(chunk) <= MAX_NOTE and digest(chunk) == ref, "note block missing or changed")
+            chunks.append(chunk)
+        value["note"] = json.loads(b"".join(chunks))
     return value, revision
 
 
 def snapshot(directory, value):
-    raw = encode(value)
+    wire = value
+    if value["version"] == 9:
+        raw_note = json.dumps(value["note"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        require(len(raw_note) <= MAX_NOTE * MAX_BLOCKS, "segmented storage budget exceeded")
+        refs = []
+        for offset in range(0, len(raw_note), MAX_NOTE):
+            chunk = raw_note[offset:offset + MAX_NOTE]
+            ref = digest(chunk)
+            path = directory / "blocks" / (ref + ".bin")
+            if path.exists():
+                require(path.read_bytes() == chunk, "existing block changed")
+            else:
+                atomic(path, chunk)
+            refs.append(ref)
+        wire = {k: v for k, v in value.items() if k != "note"}
+        wire["note_blocks"] = refs
+    raw = encode(wire)
     require(len(raw) <= MAX_NOTE * 2, "checkpoint too large; move detail to referenced evidence")
     revision = digest(raw)
     target = directory / "checkpoints" / (revision + ".json")
@@ -158,8 +186,35 @@ def continuation_review(note):
             "next_check": decision.get("next_check") if valid else "next safe business boundary"}
 
 
-def stage_review(note, previous, decision):
+def resume_status(project, note):
+    binding = note.get("resume")
+    if binding is None:
+        return {"state": "unbound", "instruction": "Read the current authoritative project entry before executing next."}
+    try:
+        observed = file_hash(Path(project), binding["path"])
+        current = observed == binding["sha256"]
+    except (OSError, ValueError, KeyError):
+        observed, current = None, False
+    return {"state": binding.get("state") if current else "review", "current": current, "observed_sha256": observed,
+            "execution_ready": current and binding.get("state") == "active", "path": binding.get("path")}
+
+
+def stage_basis(note):
+    return digest(encode({k: note.get(k) for k in ("goal", "batch", "resume")}))
+
+
+def stage_review(note, previous, decision, resume=None):
     """Bounded reminder state, never semantic approval or permission to migrate."""
+    if "resume" in note:
+        basis = stage_basis(note)
+        changed_entry = resume is not None and resume.get("current") is False
+        acknowledged = not changed_entry and decision["valid"] and decision["decision"].get("context_sha256") == basis
+        if changed_entry:
+            basis = digest(encode([basis, resume]))
+        same = previous.get("context_sha256") == basis
+        return {"batch_id": note.get("batch", {}).get("id"), "context_sha256": basis,
+                "pending": not acknowledged and not note.get("completed"),
+                "notified": previous.get("notified", False) if same and not acknowledged else False}
     batch_id = note.get("batch", {}).get("id")
     key = digest(encode(decision["decision"])) if decision["valid"] else None
     acknowledged = bool(key and key != previous.get("decision_key"))
@@ -263,9 +318,9 @@ def file_hash(root, relative):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def validate_note(note):
+def validate_note(note, segmented=False):
     require(isinstance(note, dict), "note must be an object")
-    if note_bytes(note) > MAX_NOTE:
+    if note_bytes(note) > (MAX_NOTE * MAX_BLOCKS if segmented else MAX_NOTE):
         raise ValueError("note exceeds capacity; archive settled evidence, preserve constraints: " + json.dumps(capacity(note)))
     require(isinstance(note.get("goal"), str) and note["goal"].strip(), "goal required")
     for key in ("acceptance", "decisions", "preserve", "operations", "evidence", "next", "blockers", "files", "sources"):
@@ -391,7 +446,7 @@ def memory_basis(note):
     return digest(encode({k: v for k, v in note.items() if k != "memory_review"}))
 
 
-def save(project, task, session, note, expected, patch=False, archive_superseded=False, archive_completed=False, dry_run=False, retain_sources=False):
+def save(project, task, session, note, expected, patch=False, archive_superseded=False, archive_completed=False, dry_run=False, retain_sources=False, segmented=False):
     identifier(session)
     require(isinstance(note, dict), "note must be an object")
     note = deepcopy(note)
@@ -410,6 +465,7 @@ def save(project, task, session, note, expected, patch=False, archive_superseded
             require(expected == "new", "missing checkpoint; expected must be new")
             old = {"handoff": {"phase": "NONE"}}
             require(not patch, "patch requires an existing checkpoint")
+        segmented = segmented or old.get("version") == 9
         previous = old.get("note", {})
         for field in ("batch", "continuation_settings"):
             if field not in note and field in previous:
@@ -499,24 +555,34 @@ def save(project, task, session, note, expected, patch=False, archive_superseded
                                       and (not archive_completed or op["state"] != "SUCCEEDED")]
             note.pop("record_archives", None)
             note["archive_head"] = "0" * 64  # Fixed-size placeholder for capacity validation.
-        validate_note(note)
+        validate_note(note, segmented)
+        if note.get("resume") != previous.get("resume"):
+            binding = note.get("resume", {})
+            require(set(binding) == {"path", "sha256", "state"} and binding["state"] in {"active", "paused", "review"}, "resume requires path, sha256 and active/paused/review state")
+            require(file_hash(root, binding["path"]) == binding["sha256"], "resume entry changed; read latest instruction")
         fingerprints = {p: file_hash(root, p) for p in note["files"]}
         retained = {}
-        if retain_sources:
+        if retain_sources or segmented:
             retention_note = cold if cold is not None else note
             for anchor in [*retention_note["sources"], *(a for r in retention_note.get("records", []) for a in r["sources"])]:
+                if not retain_sources:
+                    old_anchors = [*previous.get("sources", []), *(a for r in previous.get("records", []) for a in r.get("sources", []))]
+                    if anchor in old_anchors:
+                        continue
                 raw = read_source(anchor, root)
                 check_public_source(anchor, raw)
                 retained[anchor["sha256"]] = raw
         # Keep a v1.8.3-readable head until the write actually needs compact capacity.
         # Once promoted, only explicit forward conversion may lower the format.
         version = max(LEGACY_VERSION, old.get("version", LEGACY_VERSION),
-                      VERSION if note_bytes(note, legacy=True) > MAX_NOTE else LEGACY_VERSION)
+                      8 if note_bytes(note, legacy=True) > MAX_NOTE else LEGACY_VERSION)
+        if segmented:
+            version = 9
         value = {"version": version, "project": str(root), "task": task, "owner": session,
                  "updated": now(), "note": note, "files": fingerprints, "handoff": old["handoff"]}
-        require(len(encode(value)) <= MAX_NOTE * 2, "checkpoint too large; move detail to referenced evidence")
+        require(segmented or len(encode(value)) <= MAX_NOTE * 2, "checkpoint too large; move detail to referenced evidence")
         if cold is not None:
-            require(len(encode({**value, "note": cold, "archive_only": True})) <= MAX_NOTE * 2,
+            require(segmented or len(encode({**value, "note": cold, "archive_only": True})) <= MAX_NOTE * 2,
                     "archive batch too large; split the evidence update")
         if dry_run:
             return {"dry_run": True, "expected": expected, "version": version, "capacity": capacity(note), "retired_records": len(retire),
@@ -530,7 +596,7 @@ def save(project, task, session, note, expected, patch=False, archive_superseded
         revision = publish(directory, value)
     size = note_bytes(note)
     return {"revision": revision, "task": task, "version": version, "note_bytes": size,
-            "capacity_warning": size > MAX_NOTE * 0.8}
+            "capacity_warning": size > (MAX_NOTE * MAX_BLOCKS if segmented else MAX_NOTE) * 0.8}
 
 
 def verify(project, task, history=False):
@@ -578,19 +644,35 @@ def verify(project, task, history=False):
     legacy = (value["version"] <= LEGACY_VERSION and
               value["handoff"]["phase"] in {"REQUESTED", "TARGET_RECORDED", "RELEASED"})
     metrics = capacity(value["note"], legacy)
-    if metrics["note_bytes"] > MAX_NOTE * 0.8:
+    if value["version"] < 9 and metrics["note_bytes"] > MAX_NOTE * 0.8:
         advisory.append({"maintenance": "consolidate current records before another handoff; preserve original constraints"})
     active = [r for r in value["note"].get("records", []) if is_current(r)]
     if len(active) >= 8 and all(r["critical"] for r in active):
         advisory.append({"maintenance": "all current records are critical; review settled evidence and temporary states"})
     semantic = reviewed and review.get("checked_sections") == REVIEW_SECTIONS
     decision = continuation_review(value["note"])
-    capacity_ready = within_handoff_limits(metrics["note_bytes"], value["note"])
+    resume = resume_status(project, value["note"])
+    if resume.get("execution_ready") is False:
+        issues.append({"resume": resume})
+    # Existing reservations finish under their frozen checks. New format-9
+    # reservations must bind both the recovery entry and the stage decision.
+    pending = value["handoff"]["phase"] in {"REQUESTED", "TARGET_RECORDED", "RELEASED"}
+    require_resume = value["version"] == 9 and (not pending or value["handoff"].get("resume_required", False))
+    handoff_issues = []
+    if require_resume:
+        if resume.get("state") == "unbound":
+            handoff_issues.append({"resume": resume})
+        elif stage_review(value["note"], {}, decision, resume)["pending"]:
+            handoff_issues.append({"stage_review": "acknowledge the current delivery and recovery entry before handoff"})
+    capacity_ready = value["version"] == 9 or within_handoff_limits(metrics["note_bytes"], value["note"])
+    if value["version"] == 9:
+        metrics.update(basis="segmented_utf8", limit_bytes=MAX_NOTE * MAX_BLOCKS, block_bytes=MAX_NOTE)
     result = {"ok": not issues, "revision": revision, "issues": issues, "advisory": advisory,
             "memory_basis_sha256": basis, "critical_ids": sorted(critical),
-            "review_current": reviewed, "handoff_ready": not issues and reviewed and bool(critical),
+            "handoff_issues": handoff_issues,
+            "review_current": reviewed, "handoff_ready": not issues and not handoff_issues and reviewed and bool(critical),
             "semantic_review_current": semantic, "continuation_review": decision,
-            "new_handoff_ready": not issues and semantic and bool(critical) and decision["current"]
+            "new_handoff_ready": not issues and not handoff_issues and semantic and bool(critical) and decision["current"]
                 and bool(value["note"].get("batch")) and not value["note"].get("completed")
                 and decision["decision"]["decision"] == "migrate" and decision["decision"]["tools"] == "available"
                 and capacity_ready,
@@ -654,6 +736,8 @@ def recall(project, task, query="", offset=0, limit=8, history=False, revision=N
         result["unread_critical_ids"] = outside
     result["critical_outside_page_ids"] = outside
     result["remaining_critical_ids"] = [r["id"] for r in rows[offset + len(selected):] if r["critical"] and r["id"] in current_ids]
+    result["resume"] = resume_status(project, note)
+    result["stage_basis_sha256"] = stage_basis(note)
     result["coverage_scope"] = "query results only" if query else "all current records at this revision"
     if history:
         result.update(coverage_scope="query results including archives" if query else "current and archived records at this revision",
@@ -738,9 +822,9 @@ def transfer(project, task, session, expected, action, successor=None, cancel_re
             require(check["handoff_ready"], "resolve sources and acknowledge current memory review before handoff")
             require(value["note"].get("batch"), "name a finite authorized batch and its completion condition before handoff")
             size = check["capacity"]["note_bytes"]
-            require(size <= MAX_NOTE * 0.95,
+            require(value["version"] == 9 or size <= MAX_NOTE * 0.95,
                     "leave at least 5% note capacity for successor updates; consolidate without truncating constraints")
-            if size > MAX_NOTE * 0.8:
+            if value["version"] < 9 and size > MAX_NOTE * 0.8:
                 reason = value["note"].get("memory_review", {}).get("capacity_reason")
                 require(isinstance(reason, str) and 0 < len(reason.strip()) <= 500,
                         "consolidate current memory or record why remaining essential constraints require this capacity")
@@ -750,9 +834,11 @@ def transfer(project, task, session, expected, action, successor=None, cancel_re
             # Fence an old worker before a compact-only reservation becomes visible,
             # including the 80% exception rule even when the note still fits 48 KiB.
             if not within_handoff_limits(note_bytes(value["note"], legacy=True), value["note"]):
-                value["version"] = VERSION
+                value["version"] = max(8, value["version"])
             handoff = {"phase": "REQUESTED", "request_id": str(uuid.uuid4()), "from": session, "memory_policy": 4,
                        "continuation_settings": settings, "settings_source": settings_source}
+            if value["version"] == 9:
+                handoff["resume_required"] = True
             text = (f"继续已授权的同一开发目标：{value['note']['goal']}\n"
                     f"项目：{root}\n任务：{task}\n接棒预约：{handoff['request_id']}\n"
                     f"检查点入口：{directory / 'latest.json'}\n"
@@ -822,7 +908,7 @@ def export_v7(project, task, session, expected, dry_run=False):
         value, revision = load(root, task)
         require(revision == expected, "stale revision; inspect latest before exporting")
         require(value["owner"] == identifier(session), "export requires the current owner")
-        require(value["version"] == VERSION, "export requires a format 8 checkpoint")
+        require(value["version"] in {8, 9}, "export requires a format 8 or 9 checkpoint")
         require(value["handoff"]["phase"] in {"NONE", "CANCELLED", "ACCEPTED"}, "finish the existing reservation before export")
         note = value["note"]
         validate_note(note)
@@ -1024,7 +1110,8 @@ def hook(payload):
             runtime["compacted_since_decision"] = True
         runtime["continuation_review"] = {**decision,
             "due_at_safe_boundary": not decision["current"] or runtime.get("compacted_since_decision", False)}
-        runtime["stage_review"] = stage_review(value["note"], runtime.get("stage_review", {}), decision)
+        resume = resume_status(root, value["note"])
+        runtime["stage_review"] = stage_review(value["note"], runtime.get("stage_review", {}), decision, resume)
         runtime.update(checked_at=time.time(), at=now(), event=event, revision=revision, usage=sample)
         runtime["skill_version"] = SKILL_VERSION
         if transcript:
@@ -1058,7 +1145,7 @@ def hook(payload):
                        "暂不接棒须查原话范围，不能自动解除。不必换对话或重做完整审计。" + (message or ""))
             stage["notified"] = True
         if event in {"SessionStart", "PostToolUse"} and runtime.get("guidance_version") != SKILL_VERSION:
-            message = f"开发连续性已升级{SKILL_VERSION}；下一安全节点重读本机SKILL.md；优先在原对话压缩恢复，必要交接仍核验实际模型/强度。" + (message or "")
+            message = f"开发连续性已升级{SKILL_VERSION}；下一安全节点重读本机SKILL.md；核对最新指示及阶段继续方式，交接核验实际模型/强度。" + (message or "")
             runtime["guidance_version"] = SKILL_VERSION
         atomic(runtime_path, encode(runtime))
         if event in {"PreCompact", "Interrupt", "Stop", "SessionEnd"}:
@@ -1088,6 +1175,7 @@ def main():
             child.add_argument("--archive-superseded", action="store_true", help="retain inactive records in their existing historical snapshot")
             child.add_argument("--archive-completed", action="store_true", help="archive succeeded operations; preserve lookup and replay guards")
             child.add_argument("--dry-run", action="store_true", help="validate proposed state and capacity without publishing")
+            child.add_argument("--segmented", action="store_true", help="opt into format 9 bounded content-addressed blocks; keeps active records current")
             child.add_argument("--retain-sources", action="store_true", help="retain verified non-sensitive source slices before publication")
         if name == "verify":
             child.add_argument("--history", action="store_true", help="audit archived original anchors as well as current state")
@@ -1133,7 +1221,7 @@ def main():
         sys.stderr.reconfigure(encoding="utf-8")
     try:
         if args.command == "save":
-            result = save(args.project, args.task, args.session, bounded_json(args.input), args.expected, args.patch, args.archive_superseded, args.archive_completed, args.dry_run, args.retain_sources)
+            result = save(args.project, args.task, args.session, bounded_json(args.input), args.expected, args.patch, args.archive_superseded, args.archive_completed, args.dry_run, args.retain_sources, args.segmented)
         elif args.command == "recall":
             result = recall(args.project, args.task, args.query, args.offset, args.limit, args.history, args.revision, args.detail)
         elif args.command == "export-v7":

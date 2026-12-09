@@ -8,7 +8,14 @@ dev-continuity is an independent community skill for long development tasks, int
 
 This is not an OpenAI product, infinite memory, a background agent, or a promise of uninterrupted execution.
 
-## What's new in 1.9.1
+## What's new in 1.10.0
+
+- Opt-in `save --segmented` stores complete notes as 48 KiB content-addressed blocks (format 9), while recall remains paginated. The old 48 KiB / 95% handoff thresholds apply only to formats 7/8. The 512-block / 24 MiB resource bound is not a model context or token budget.
+- Bind `resume` to an existing authoritative file and active/paused/review state. Changed or paused instructions prevent executing stale next steps. New format-9 handoffs require a current binding and a matching `continuation.context_sha256` stage acknowledgement; routine memory saves do not require handoff readiness.
+- New verified non-secret sources are retained automatically. Use `--retain-sources` on initial migration. Preserve original references and history; older writers reject format 9. Existing reservations keep their frozen checks; new reservations retain recovery checks through acceptance and preserve actual model/effort matching.
+- Installation does not migrate projects. Back up, validate a replica, then migrate at the owner's safe boundary using the [migration guide](dev-continuity/references/memory.md#格式9迁移与恢复入口). Pauses remain in effect. Real handoff effectiveness and net token savings still require production-workflow observation.
+
+### What's new in 1.9.1
 
 - Resolve relative source paths against the supplied project, never an unrelated working directory. Absolute historical sources and verified retained slices remain compatible.
 - Preserve mutable sources before rewriting them. Recover a moved slice only when its full original digest matches, without changing the old reference. Refresh the short continuation decision at the agreed boundary even within the same batch.
@@ -152,9 +159,9 @@ Use a full note with `--expected new` and no `--patch` for initial registration.
 
 Data lives in the registered project's `.dev-continuity/`: immutable checkpoints, source slices, session mappings, handoff prompts, and hook events. Scripts make no network calls. Nevertheless, notes, paths, retained text, and command output may contain private information. Keep this directory, installation plans, and backups out of public repositories. Secret detection is intentionally limited and is not automatic redaction.
 
-The note limit is 48 KiB. Above 80%, a new handoff requires consolidation or a specific justification; above 95%, it is blocked to leave update headroom. Usage starts with a 256 KiB tail and expands to at most an 8 MiB range when needed, skipping large image/tool lines. Unknown reasons remain explicit and never imply low pressure. These reads do not add model calls.
+For formats 7/8 the note limit is 48 KiB. Above 80%, a new handoff requires consolidation or a specific justification; above 95%, it is blocked to leave update headroom. Usage starts with a 256 KiB tail and expands to at most an 8 MiB range when needed, skipping large image/tool lines. Unknown reasons remain explicit and never imply low pressure. These reads do not add model calls.
 
-At 70%, save meaningful changes. At 80%, after compaction or at a batch transition, check recoverability at the next safe boundary and continue in the same conversation when it works. Evaluate a handoff only on user request, a host continuation problem, or concrete recovery failures that migration would help. Unknown usage does not imply spare capacity or justify migration. Use actual client samples rather than the model API's nominal window. `PreCompact` records machine state; semantic review still requires the agent.
+At 70%, save meaningful changes. At 80%, after compaction or at a batch transition, check recoverability at the next safe boundary and continue in the same conversation when it works. Evaluate handoff benefits at substantive stage boundaries and agreed review points, as well as on user request, host continuation problems or concrete recovery failures. Unknown usage does not imply spare capacity or justify migration. Use actual client samples rather than the model API's nominal window. `PreCompact` records machine state; semantic review still requires the agent.
 
 `verify --history` can report current state as valid while returning exit code 1 for missing historical originals. Smaller files do not establish net token or monetary savings.
 
@@ -170,7 +177,7 @@ python3 install.py restore --file /path/to/receipt.json
 
 CI targets Windows/Ubuntu and Python 3.11/3.14. It does not prove every Codex host's hook or task-creation integration. macOS is not included in this CI matrix.
 
-Restore refuses to overwrite files changed after installation. Supply the original `--home`/`--skill-dir` when applicable. Version 1.9 reads formats 1–8 and does not migrate task data on install. If v1.8.3 rejects format 8, restore a compatible program and resume the latest revision. When an older writer is essential, back up the latest checkpoint, archives, sources and receipts; run `export-v7 --project PROJECT --task TASK --session OWNER --expected LATEST_REV --dry-run` with v1.9, then repeat without `--dry-run` only if the preview passes. Pending reservations, an oversized legacy note, an incompatible reachable archive or failed integrity checks prevent conversion.
+Restore refuses to overwrite files changed after installation. Supply the original `--home`/`--skill-dir` when applicable. Version 1.10 reads formats 1–9 and does not migrate task data on install. If an older writer rejects format 8/9, restore a compatible program and resume the latest revision. When an older writer is essential, back up the latest checkpoint, archives, sources and receipts; run `export-v7 --project PROJECT --task TASK --session OWNER --expected LATEST_REV --dry-run` with v1.10, then repeat without `--dry-run` only if the preview passes. Pending reservations, an oversized legacy note, an incompatible reachable archive or failed integrity checks prevent conversion.
 
 Verify the exported revision, prior references and next action before using the older writer. Never restore an old task pointer to make old software run.
 

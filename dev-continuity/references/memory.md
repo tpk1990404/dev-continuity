@@ -77,7 +77,7 @@ py -3 -X utf8 SCRIPT save --project PROJECT --task TASK --session SESSION --expe
 py -3 -X utf8 SCRIPT save --project PROJECT --task TASK --session SESSION --expected REV --input DELTA.json --patch --archive-superseded --archive-completed
 ```
 
-容量紧张、迁移或批量整理时先 dry-run，不必每次预检。verify 返回 capacity 的计量口径和可归档数量；save 预演显示目标格式。当前正文限 48 KiB，按无排版空白的 UTF-8 JSON 计量；实际单个快照仍至多 96 KiB，哈希和原文编码保持。旧格式的在途预约按原计量核验。
+容量紧张、迁移或批量整理时先 dry-run，不必每次预检。verify 返回 capacity 的计量口径和可归档数量；save 预演显示目标格式。旧格式（7/8）正文限 48 KiB，按无排版空白的 UTF-8 JSON 计量；实际单个快照仍至多 96 KiB，哈希和原文编码保持。旧格式的在途预约按原计量核验。
 
 --archive-superseded 移出已替代/已退役记录；--archive-completed 仅移出 SUCCEEDED 操作。FAILED 默认保持当前；STARTED_UNKNOWN、NOT_STARTED 必须保持当前。归档操作仍按 ID 检查，禁止重置；完全相同的重存保持幂等。原 ID 不复用，不以新 ID 绕过单次许可。
 
@@ -142,3 +142,22 @@ source --project PROJECT --input ANCHOR.json --retain 可显式保存某段。�
 verify --history 按需审计历史原文，单独返回 history.ok，历史失配也返回非零退出码；当前 ok 与历史原文完整性不能混称。普通 verify 不重复扫描历史原文内容。
 
 1.9 读取格式1–8；普通兼容写入仍用7。首次保存超过旧正文上限，或首次准备只有新计量允许的预约时，才与该次修订一起写8。格式8不会因正文变小自动降级，v1.8.3拒绝读写最新格式8。既有预约保留原策略、编号、设置和核验；安装不会迁移项目数据。恢复兼容程序即可从最新状态继续；若必须交由 v1.8.3 写入，见[安全导出](operations.md#安全导出给-v183)。
+
+
+## 格式9迁移与恢复入口
+
+1.10.0 保持旧格式默认行为。当前 owner 在安全节点、无在途预约时显式 `save --patch --segmented --retain-sources --dry-run`，通过后同参数去掉 dry-run。先备份可达检查点与来源；源码验证仅在副本进行。新旧项目均可选择格式9，安装本身不改项目。首次迁移有失配来源时先核实；不能用摘要补原文。
+
+迁移 patch 复用当前入口，示例字段：
+```json
+{"resume":{"path":"docs/current-plan.md","sha256":"已读取文件的实际SHA256","state":"active"},"next":["当前授权交付的首个缺口"]}
+```
+state 为 active/paused/review；暂停或只待决定时用 paused/review，不能为通过而标 active。绑定文件变化后 recall 的 resume.execution_ready=false，先读新原文再更新绑定及 next。建议引用现有短的权威入口；若文件含流水导致变化，核对受影响部分，不重审全部历史。没有绑定的旧记录返回 unbound 提醒，不宣称已核对最新指示。
+
+复核时读取 recall.stage_basis_sha256，在 memory_review.continuation.context_sha256 中登记，并保留真实 reason/next_check/at。其摘要仅覆盖 goal/batch/resume，普通进度保存不会反复触发；实际阶段、重要指示变化会重新待复核，换时间不能清除。语义由代理对照原话；程序不声称理解了自然语言。完整交接仍需原有五部分复核、来源和设置核验。
+
+格式9的检查点保存 note_blocks 哈希列表；blocks 中按48 KiB原始字节块存储完整紧凑JSON（跨UTF-8字符的块须拼接后解析）。先写块再发布入口，任何缺块或摘要错误拒绝读取，不回退旧进度。record/operation/recall 对外保持原ID、有效性和分页语义；本地程序有界重组正文，不把全量内容发给模型。最多512块（24 MiB）是防异常输入的资源边界，不是token预算；达到边界明确失败，不删记忆，也不宣称无限存储。
+
+格式9取消95%固定余量门禁，保存/预约真实写入失败仍须处理；保留全部来源、owner与模型检查。新增来源自动按SHA去重保留，已存在的历史失配不因普通新增保存被改写；必要交接仍会阻止未核验的关键来源。旧格式在途交接不迁移，按旧预约收尾。旧程序拒绝9；export-v7 只允许最新状态实际装得下且整个归档兼容时向前导出，不能回滚指针。安装前备份不是回退项目进度的授权。
+
+格式9新建交接必须同时满足：resume 已绑定且当前为 active，以及 continuation.context_sha256 匹配 stage_basis_sha256。verify 的 handoff_issues 单独报告交接欠项，不将其当作原文损坏；普通 save 和符合原条件的安全导出仍可进行。新预约记录 resume_required 并在释放、接受时继续核验；已经开始且没有此标记的旧预约沿冻结检查收尾，结束后再次新建须满足新条件。
