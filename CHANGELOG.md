@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.1 — 2026-12-18
+
+- 普通采样在抢锁前先检查 45 秒间隔。压缩、停止、中断和退出独立保存最小回执，后台繁忙时短暂重试。Windows 新建的后台锁随进程退出释放。保留正式写入锁和旧锁，不自动删锁。
+- 恢复先看暂停、最新改派和当前重点。`recall --brief` 用计数代替重复的页外编号，保留关键记录、来源核对和下一页位置。默认输出仍能查看编号。首屏可提示较新的已完成对话时间，不返回聊天原文。
+- 修复相对项目路径误判及格式 9 容量预演。区分当前完整性、恢复入口、历史原文和新交接资格。历史检查可识别字节正确但中文被截断的片段。
+- 格式 9 新交接若使用压缩前的迁移决定，先核对最新指示再更新短决定。原地保存、已开始的预约、唯一写入权和模型强度校验保持原规则。
+- 兼容现有格式，无需重迁项目或更改 Hooks。新回执只保留事件与版本信息，详细运行状态仍在 runtime。历史回执原样保留。
+
+### English
+
+Lifecycle receipts survive a busy sampler. Windows releases new hook locks on process exit. Recovery surfaces the current scope and pause state first. Optional brief paging avoids repeated ID lists. Relative paths and format 9 capacity previews now agree with verification. History checks detect invalid UTF-8. New format 9 reservations recheck migration decisions after compaction. Existing reservations retain their original checks. No project migration or configuration change is required.
+
 ## 1.10.0 — 2026-12-09
 
 - Opt-in format 9: bounded content-addressed note blocks; active IDs and paginated recall preserved; no 95% handoff cap after migration.

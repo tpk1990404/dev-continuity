@@ -1,5 +1,13 @@
 # 操作参考
 
+1.10.1 用 `recall --brief` 首次读取当前页，再固定修订翻页。首屏可在身份匹配的负责人日志末尾最多 1 MiB 内查找保存后已完成的一轮对话。newer_turn 只给请求和答复时间，不输出聊天正文，不代替用户授权，不自动写入。日志不可用、分段或内容超出范围时可能没有提示，仍须核对最新指示。固定修订和历史查询不重复扫描。
+
+日常恢复优先用 `recall --brief`，按 `next_offset` 翻页至关键项读完。页外编号改用 `critical_outside_page_count` 和 `remaining_critical_count`，查询只覆盖命中项。省略 --brief 可查完整编号。focus 依次取 progress.focus、progress.active、批次范围，仅用于定位。先核最新用户指示与入口，暂停、入口不匹配或历史视图均不执行旧 next。
+
+`verify` 的 integrity_ok 仅反映当前检查点、依赖和来源检查。分别看 resume、history 和 new_handoff_ready。旧 ok 与退出码仍保守处理。历史出现 bytes_verified_invalid_utf8 时保留原件，沿修正入口读回。格式 9 总上限 24 MiB，单块 48 KiB，单次输入文件 96 KiB。容量数字不是 token。
+
+后台事件先在 events 独立保存最小回执，再短暂重试共享状态。回执只证明事件发生，详细样本留在 runtime。Windows 新建 hook.lock 随进程退出释放。旧锁或其他平台若持续占用，安全节点核持有进程与最新回执，不凭文件年龄删锁，不动 write.lock。后台异常先核最近记录与新指示，只补缺失的实质变化。压缩后要新建格式 9 交接，若迁移决定早于最近压缩回执，核对最新授权与范围后更新 continuation 和真实 at。已预约交接沿原规则完成。
+
 1.10.0：格式9的首次迁移、权威入口绑定和阶段确认见[格式9迁移](memory.md#格式9迁移与恢复入口)。下面的48 KiB/95%限制仅适用于旧格式；安装不自动迁移项目，在途预约沿原规则。export-v7也可检查格式9，但必须完整满足旧版容量和历史兼容。
 
 以下命令使用当前环境中本 Skill 的绝对脚本路径；Windows 统一使用 `py -3 -X utf8`；其他平台使用可用的 Python 3。`PROJECT` 是真实工作目录，`TASK` 是稳定任务标识，`SESSION` 是当前真实对话 ID。不要把示例字样作为实际 ID。

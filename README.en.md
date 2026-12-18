@@ -8,6 +8,13 @@ dev-continuity is an independent community skill for long development tasks, int
 
 This is not an OpenAI product, infinite memory, a background agent, or a promise of uninterrupted execution.
 
+## What's new in 1.10.1
+
+- Lifecycle events get a small independent receipt before sampling. Routine checks throttle before locking. Windows releases new hook locks when the process exits.
+- Read the latest instructions and pause state first. `recall --brief` keeps records and pagination but replaces repeated off-page IDs with counts. The first live brief page can point to a later completed exchange by timestamp, without exposing its text.
+- Relative project paths and format 9 capacity previews now agree with verification. Current integrity, resume state, historical text and reservation readiness have separate results. History flags malformed UTF-8.
+- Refresh a pre-compaction migration decision before a new format 9 reservation. Ordinary saves and pending transfers keep their existing checks. No migration, hook reconfiguration or model change is required.
+
 ## What's new in 1.10.0
 
 - Opt-in `save --segmented` stores complete notes as 48 KiB content-addressed blocks (format 9), while recall remains paginated. The old 48 KiB / 95% handoff thresholds apply only to formats 7/8. The 512-block / 24 MiB resource bound is not a model context or token budget.

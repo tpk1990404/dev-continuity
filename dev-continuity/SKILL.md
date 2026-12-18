@@ -2,7 +2,7 @@
 name: dev-continuity
 description: Maintain resumable development checkpoints, trace decisions to source records, and transfer unfinished work across conversations. Use for long development tasks, context pressure, interruption recovery, or handoff; skip routine one-step edits and unrelated questions.
 metadata:
-  version: "1.10.0"
+  version: "1.10.1"
 ---
 
 # 开发连续性
@@ -13,9 +13,9 @@ metadata:
 
 ## 日常恢复与推进
 
-1. 先核对项目当前权威入口的暂停、改派、纠正和授权，再用 scripts/continuity.py recall；resume 为 review/paused 时不得执行旧 next。固定 revision 读完当前关键项：完整目标、批次、决定及理由、验证边界、禁止事项、未完成操作和 next。先按当前权威入口确认完整目标及批准交付物，再用历史 next；它不授予新权限。同 revision 不重复加载；跨压缩不假定旧阅读仍在上下文。
+1. 先核最新用户指示与项目权威入口，再用 scripts/continuity.py recall --brief。先看 resume 和 focus。若有 newer_turn，按时间核对后续用户原话和已交成果，避免重做。无提示不代表已同步。暂停、改派、纠正优先，review/paused 不执行旧 next。批次、重点与下一步冲突时先查原文，旧计划保留待办。固定 revision 按 next_offset 读完关键项，核完整目标、决定理由、验收、禁区、未完操作和下一步。历史不授予权限。同版不重复加载，跨压缩须核恢复内容。
 2. 按模块用 recall --query，旧决定用 --history --query；record --id 查一条，--source-index N 取一个已核对非敏感原文片段。查询是子串匹配，优先 ID 或关键词；未命中先换相关关键词、查权威文档及必要原文，再判断是否缺依据，不能直接说“用户未做/规则未定”。冲突核对较新指示和当前现场。外部操作前用 operation --id 查当前与历史；未找到不授予权限。
-3. 按已授权有限批次推进，batch 写范围和完成条件，next 对应缺口。当前交付内有独立且已授权下一步就继续；人工、费用或新业务决定只暂停依赖动作。用户停止优先，不新增目标或无限找缺陷。
+3. 按已授权有限批次推进，改派时同步 batch 范围及完成条件、progress 当前重点和 next。当前交付内有独立且已授权下一步就继续；人工、费用或新业务决定只暂停依赖动作。用户停止优先，不新增目标或无限找缺陷。
 4. 暂停、改派、重要纠正与授权变化优先更新项目原记录及恢复入口，旧 next 不得仍作为可执行指令；安全节点保存并回读确认。重要要求/纠正、取舍、完成/失败、阻塞或 next 实质变化后及时 save --patch；中断后在下一安全节点补齐，不等交接、不逐轮重存。同步核对 goal/progress/decisions/evidence/next，过时现状退出当前、历史保留。日常保存不刷新整套 memory_review；verify 用于必要审计或定位问题。
 
 ## 保存什么，何时整理
@@ -34,7 +34,7 @@ critical 是本次恢复必读，含完整需求入口、权限、禁止、未�
 
 “已提示”不等于“已复核”，不能仅更新时间消除待办。复核结果绑定本次交付及最新指示，见格式9恢复入口。暂缓须有具体原因和可识别节点，“同一工程”或“等全部功能完成”不足以无限延续。同一 batch 内也须在约定节点实际复核后，或理由/复核点变化时，同步已有 memory_review.continuation，按[阶段复核](references/memory.md#阶段复核)保存短结论；at 是真实核对时间，不能只刷时间消除提醒。同版本有效审计可复用。只有影响继续方式或需要澄清时才向用户简述，不固定提醒。“暂不接棒”保留原话与适用范围；到相关节点查后续指示，不擅自扩大成永久限制，也不按时间或压缩次数自动解除。范围不清且确需迁移时一次澄清，独立已授权工作继续。
 
-用户要求、宿主不能可靠续跑、阶段复核认为迁移有益或出现具体恢复问题时，依实际授权交接。先读[操作参考](references/operations.md)的“一次接棒”，格式9新预约须绑定有效恢复入口并确认同一阶段，普通保存无需先达到可交接状态。按既有预约一次 → 记录真实新任务 → 释放旧写入权 → 接棒执行 next。适用的暂不接棒限制未解除、目标完成或无独立 next 时不创建；结果未知先查，不重复创建或并发写入。继承当前 owner 最新同一条实际 turn_context 的 model/effort，prepare 冻结；有用户依据的调整绑定来源 owner。accept 核验实际设置，不符或未知保持只读并重试同一预约，旧预约保留原策略。
+用户要求、宿主不能可靠续跑、阶段复核认为迁移有益或出现具体恢复问题时，依实际授权交接。先读[操作参考](references/operations.md)的“一次接棒”，格式9新预约须绑定有效恢复入口并确认同一阶段。迁移决定早于压缩时，查最新原话再更新短决定，同版审计可复用。普通保存无需先达到可交接状态。按既有预约一次 → 记录真实新任务 → 释放旧写入权 → 接棒执行 next。适用的暂不接棒限制未解除、目标完成或无独立 next 时不创建；结果未知先查，不重复创建或并发写入。继承当前 owner 最新同一条实际 turn_context 的 model/effort，prepare 冻结；有用户依据的调整绑定来源 owner。accept 核验实际设置，不符或未知保持只读并重试同一预约，旧预约保留原策略。
 
 Python 3.11+ 标准库；Windows 用 py -3 -X utf8。首次使用保存命令、用量观察或安装时按需读[操作参考](references/operations.md)。usage 跟随身份核实的当前负责人日志，子代理不更新父对话状态；unknown 不猜比例或推定迁移，不用 API 名义窗口代替客户端容量。Hooks 只低频记录状态与短提示，不生成摘要、增加模型调用、轮询或强制续跑；工具缺失保留短交接正文，不伪造成功或承诺应用退出后续跑。
 

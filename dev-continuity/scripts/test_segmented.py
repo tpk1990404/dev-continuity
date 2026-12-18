@@ -27,6 +27,112 @@ class SegmentedTest(unittest.TestCase):
         review["continuation"]["context_sha256"] = c.stage_basis(note)
         self.save({"memory_review":review})
 
+    def test_relative_root_and_preview_use_the_same_format_as_verify(self):
+        from contextlib import chdir
+        self.save({"evidence": ["a"*17000]*4}, segmented=True)
+        self.review()
+        with chdir(self.root):
+            preview = c.save(".", "task", "old", {}, self.rev, patch=True, dry_run=True)
+            result = c.verify(".", "task")
+            self.assertEqual(result["capacity"], preview["capacity"])
+            self.assertEqual(result["capacity"]["limit_bytes"], c.MAX_NOTE * c.MAX_BLOCKS)
+            self.assertTrue(result["new_handoff_ready"])
+            self.assertTrue(c.recall(".", "task")["resume"]["current"])
+            self.assertFalse(c.resume_status(".", {"resume":{"path":"../outside", "sha256":"0"*64}})["current"])
+
+    def test_brief_recovery_keeps_priorities_and_current_records(self):
+        self.save({"resume":{"path":"a.txt", "sha256":c.file_hash(self.root,"a.txt"), "state":"paused"},
+                   "progress":{"focus":"discuss only", "active":"old deliverable"},
+                   "records":[self.f.record("more","Second boundary")]},segmented=True)
+        first = c.recall(self.root, "task", detail=False, brief=True, limit=1)
+        self.assertLess(list(first).index("resume"),list(first).index("records"))
+        self.assertFalse(first["execution_authorized"])
+        self.assertEqual(first["focus"],"discuss only")
+        self.assertEqual(first["remaining_critical_count"],1)
+        second = c.recall(self.root,"task",detail=False,brief=True,offset=first["next_offset"])
+        self.assertEqual(second["remaining_critical_count"],0)
+        self.assertEqual(second["records"][0]["id"],"more")
+        self.assertTrue(c.verify(self.root,"task")["integrity_ok"])
+        self.assertFalse(c.verify(self.root,"task")["new_handoff_ready"])
+
+    def test_busy_hook_keeps_compaction_and_blocks_only_new_reservations(self):
+        self.save({}, segmented=True)
+        self.review()
+        _, d = c.store(self.root,"task")
+        payload = {"cwd":str(self.root),"session_id":"old","transcript_path":str(self.root/"old.jsonl")}
+        self.assertTrue(c.verify(self.root,"task")["new_handoff_ready"])
+        c.hook({**payload,"hook_event_name":"PostToolUse"})
+        with c.lock(d, "hook.lock"):
+            with patch.object(c,"hook_slot",side_effect=AssertionError("unexpected lock attempt")):
+                self.assertEqual(c.hook({**payload,"hook_event_name":"PostToolUse"}),{})
+            for event in ("PreCompact","Stop","Interrupt","SessionEnd"):
+                result=c.hook({**payload,"hook_event_name":event})
+                self.assertIn("回执已保存",result["systemMessage"])
+                files=list((d/"events").glob("*-"+event+".json"))
+                self.assertEqual(len(files),1)
+                self.assertEqual(c.bounded_json(files[0])["revision"],self.rev)
+            self.assertTrue((d/"hook.lock").exists())
+        check=c.verify(self.root,"task")
+        self.assertTrue(check["integrity_ok"])
+        self.assertIn("compaction",check["handoff_issues"][0])
+        with self.assertRaises(ValueError):
+            c.transfer(self.root,"task","old",self.rev,"prepare")
+        self.review()
+        self.rev=c.transfer(self.root,"task","old",self.rev,"prepare")["revision"]
+        c.hook({**payload,"hook_event_name":"PreCompact"})
+        for phase in ("target","release","accept"):
+            result=c.transfer(self.root,"task","new" if phase=="accept" else "old",self.rev,phase,successor="new")
+            self.rev=result["revision"]
+        self.assertEqual(result["handoff"]["phase"],"ACCEPTED")
+
+    def test_concurrent_hook_sampling_and_lifecycle(self):
+        from concurrent.futures import ThreadPoolExecutor
+        p={"cwd":str(self.root),"session_id":"old","transcript_path":str(self.root/"old.jsonl")}
+        with ThreadPoolExecutor(5) as pool:
+            out=list(pool.map(lambda e:c.hook({**p,"hook_event_name":e}), ["PostToolUse"]*10))
+        self.assertFalse(any("systemMessage" in item for item in out))
+        self.assertFalse((self.root/".dev-continuity/task/hook.lock").exists())
+
+    def test_history_flags_verified_bytes_with_cut_character(self):
+        _, d = c.store(self.root,"task")
+        (self.root/"text.txt").write_bytes("字".encode())
+        v,_=c.load(self.root,"task")
+        v["note"]["sources"]=[c.make_anchor(self.root/"text.txt",0,2)]
+        v["archive_only"]=True
+        archive=c.snapshot(d,v)
+        v.pop("archive_only")
+        v["note"]["sources"]=[]
+        v["note"]["archive_head"]=archive
+        c.publish(d,v)
+        check=c.verify(self.root,"task",history=True)
+        self.assertTrue(check["integrity_ok"])
+        self.assertEqual(check["history"]["issues"][0]["status"],"bytes_verified_invalid_utf8")
+
+    def test_brief_locates_newer_finished_exchange_without_exposing_text(self):
+        from datetime import datetime, timezone, timedelta
+        self.save({},segmented=True)
+        self.review()
+        log = self.root / "old.jsonl"
+        start = datetime.now(timezone.utc) + timedelta(seconds=1)
+        def append(role, phase, seconds):
+            item = {"timestamp":(start + timedelta(seconds=seconds)).isoformat(),
+                    "type":"response_item","payload":{"role":role,"phase":phase,
+                    "type":"message","content":"private exchange"}}
+            with log.open("ab") as stream:
+                stream.write(json.dumps(item).encode()+b"\n")
+        def read():
+            return c.recall(self.root,"task",brief=True,detail=False)
+        append("user",None,0)
+        append("assistant","commentary",1)
+        self.assertNotIn("newer_turn",read())
+        append("assistant","final_answer",2)
+        view=read()
+        self.assertEqual(view["newer_turn"]["request_at"],start.isoformat())
+        self.assertNotIn("private exchange",json.dumps(view))
+        self.assertFalse(view["execution_authorized"])
+        log.write_bytes(log.read_bytes().replace(b'"id": "old"',b'"id": "other"'))
+        self.assertNotIn("newer_turn",read())
+
     def test_large_handoff_append_and_old_version_fence(self):
         self.save({"decisions": ["完整原话" * 1000] * 12}, segmented=True)
         self.assertGreater(c.note_bytes(c.load(self.root,"task")[0]["note"]), c.MAX_NOTE)

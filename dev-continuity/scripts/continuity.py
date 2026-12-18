@@ -16,12 +16,13 @@ import uuid
 
 LEGACY_VERSION = 7  # Highest format understood by v1.8.3.
 VERSION = 9
-SKILL_VERSION = "1.10.0"
+SKILL_VERSION = "1.10.1"
 MAX_NOTE = 48 * 1024
 TAIL = 256 * 1024
 MAX_USAGE_SCAN = 8 * 1024 * 1024
 MAX_SOURCE = 16 * 1024
 MAX_BLOCKS = 512
+HOOK_EVENTS = {"SessionStart", "PreCompact", "PostToolUse", "Stop", "Interrupt", "SessionEnd"}
 REVIEW_SECTIONS = ["goal", "progress", "decisions", "evidence", "next"]
 SECRET_PATTERN = r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|\b(?:sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
 
@@ -191,7 +192,7 @@ def resume_status(project, note):
     if binding is None:
         return {"state": "unbound", "instruction": "Read the current authoritative project entry before executing next."}
     try:
-        observed = file_hash(Path(project), binding["path"])
+        observed = file_hash(Path(project).resolve(strict=True), binding["path"])
         current = observed == binding["sha256"]
     except (OSError, ValueError, KeyError):
         observed, current = None, False
@@ -293,9 +294,10 @@ def within_handoff_limits(size, note):
             isinstance(reason, str) and 0 < len(reason.strip()) <= 500)
 
 
-def capacity(note, legacy=False):
-    return {"note_bytes": note_bytes(note, legacy), "limit_bytes": MAX_NOTE,
-            "basis": "v1.8.3" if legacy else "compact_utf8",
+def capacity(note, legacy=False, segmented=False):
+    return {"note_bytes": note_bytes(note, legacy), "limit_bytes": MAX_NOTE * (MAX_BLOCKS if segmented else 1),
+            "basis": "segmented_utf8" if segmented else "v1.8.3" if legacy else "compact_utf8",
+            "block_bytes": MAX_NOTE, "input_limit_bytes": MAX_NOTE * 2,
             "field_bytes": {k: note_bytes(v, legacy) for k, v in note.items()},
             "archivable_records": sum(not is_current(r) for r in note.get("records", [])),
             "archivable_operations": sum(op["state"] == "SUCCEEDED" for op in note.get("operations", []))}
@@ -321,7 +323,7 @@ def file_hash(root, relative):
 def validate_note(note, segmented=False):
     require(isinstance(note, dict), "note must be an object")
     if note_bytes(note) > (MAX_NOTE * MAX_BLOCKS if segmented else MAX_NOTE):
-        raise ValueError("note exceeds capacity; archive settled evidence, preserve constraints: " + json.dumps(capacity(note)))
+        raise ValueError("note exceeds capacity; archive settled evidence, preserve constraints: " + json.dumps(capacity(note, segmented=segmented)))
     require(isinstance(note.get("goal"), str) and note["goal"].strip(), "goal required")
     for key in ("acceptance", "decisions", "preserve", "operations", "evidence", "next", "blockers", "files", "sources"):
         require(isinstance(note.get(key), list), key + " must be a list")
@@ -585,7 +587,7 @@ def save(project, task, session, note, expected, patch=False, archive_superseded
             require(segmented or len(encode({**value, "note": cold, "archive_only": True})) <= MAX_NOTE * 2,
                     "archive batch too large; split the evidence update")
         if dry_run:
-            return {"dry_run": True, "expected": expected, "version": version, "capacity": capacity(note), "retired_records": len(retire),
+            return {"dry_run": True, "expected": expected, "version": version, "capacity": capacity(note, segmented=segmented), "retired_records": len(retire),
                     "retired_operations": len(retired_ids), "retained_sources": len(retained)}
         for sha, raw in retained.items():
             retain_bytes(root, sha, raw)
@@ -643,7 +645,7 @@ def verify(project, task, history=False):
                 and review.get("critical_ids") == sorted(critical))
     legacy = (value["version"] <= LEGACY_VERSION and
               value["handoff"]["phase"] in {"REQUESTED", "TARGET_RECORDED", "RELEASED"})
-    metrics = capacity(value["note"], legacy)
+    metrics = capacity(value["note"], legacy, value["version"] == 9)
     if value["version"] < 9 and metrics["note_bytes"] > MAX_NOTE * 0.8:
         advisory.append({"maintenance": "consolidate current records before another handoff; preserve original constraints"})
     active = [r for r in value["note"].get("records", []) if is_current(r)]
@@ -651,6 +653,7 @@ def verify(project, task, history=False):
         advisory.append({"maintenance": "all current records are critical; review settled evidence and temporary states"})
     semantic = reviewed and review.get("checked_sections") == REVIEW_SECTIONS
     decision = continuation_review(value["note"])
+    integrity_ok = not issues
     resume = resume_status(project, value["note"])
     if resume.get("execution_ready") is False:
         issues.append({"resume": resume})
@@ -664,10 +667,25 @@ def verify(project, task, history=False):
             handoff_issues.append({"resume": resume})
         elif stage_review(value["note"], {}, decision, resume)["pending"]:
             handoff_issues.append({"stage_review": "acknowledge the current delivery and recovery entry before handoff"})
+        # Only a new reservation needs a post-compaction check. Never strand
+        # an already frozen transfer or gate normal saves on a full audit.
+        elif not pending and decision["current"] and decision["decision"]["decision"] == "migrate":
+            _, directory = store(project, task)
+            reviewed_at = timestamp(decision["decision"]["at"])
+            for event in (directory / "events").glob("*.json"):
+                if not event.name.endswith(("-PreCompact.json", "-SessionStart.json")):
+                    continue
+                stamp = event.name.split("-", 1)[0]
+                if stamp.isdigit() and int(stamp) / 1e9 > reviewed_at:
+                    receipt = bounded_json(event)
+                    if receipt.get("event") == "SessionStart" and not receipt.get("compact_start"):
+                        continue
+                    if receipt.get("owner", value["owner"]) == value["owner"]:
+                        handoff_issues.append({"compaction": "check latest instructions and refresh the migration decision"})
+                        break
     capacity_ready = value["version"] == 9 or within_handoff_limits(metrics["note_bytes"], value["note"])
-    if value["version"] == 9:
-        metrics.update(basis="segmented_utf8", limit_bytes=MAX_NOTE * MAX_BLOCKS, block_bytes=MAX_NOTE)
-    result = {"ok": not issues, "revision": revision, "issues": issues, "advisory": advisory,
+    result = {"ok": not issues, "integrity_ok": integrity_ok, "resume": resume,
+              "revision": revision, "issues": issues, "advisory": advisory,
             "memory_basis_sha256": basis, "critical_ids": sorted(critical),
             "handoff_issues": handoff_issues,
             "review_current": reviewed, "handoff_ready": not issues and not handoff_issues and reviewed and bool(critical),
@@ -691,14 +709,47 @@ def verify(project, task, history=False):
                     continue
                 seen.add(key)
                 try:
-                    read_source(anchor, project)
+                    read_source(anchor, project).decode("utf-8")
+                except UnicodeDecodeError:
+                    failures.append({"record": record_id, "source": anchor.get("path"), "revision": rev,
+                                     "status": "bytes_verified_invalid_utf8"})
                 except (OSError, ValueError, KeyError, TypeError):
                     failures.append({"record": record_id, "source": anchor.get("path"), "revision": rev})
         result["history"] = {"sources_checked": len(seen), "ok": not failures, "issues": failures}
     return result
 
 
-def recall(project, task, query="", offset=0, limit=8, history=False, revision=None, detail=True):
+def newer_turn(directory, owner, updated):
+    """Locate a completed exchange after the checkpoint, without returning chat text."""
+    try:
+        runtime = bounded_json(directory / ("runtime-" + owner + ".json"))
+        with Path(runtime["transcript"]["path"]).open("rb") as stream:
+            if not owner_transcript(stream, owner):
+                return None
+            start = max(0, stream.seek(0, 2) - 4 * TAIL)
+            stream.seek(start)
+            lines = stream.read(4 * TAIL).splitlines()
+        reply = None
+        for line in reversed(lines[1:] if start else lines):
+            if len(line) > 65536 or b'"response_item"' not in line[:180] or b'"message"' not in line[:300]:
+                continue
+            item = json.loads(line)
+            message = item.get("payload")
+            if item.get("type") != "response_item" or not isinstance(message, dict) or message.get("type") != "message":
+                continue
+            if timestamp(item["timestamp"]) <= timestamp(updated):
+                break
+            if message.get("role") == "assistant" and message.get("phase") == "final_answer":
+                reply = item["timestamp"]
+            elif reply and message.get("role") == "user":
+                return {"request_at": item["timestamp"], "reply_at": reply,
+                        "instruction": "Check the newer request and outcome before using saved next. No new authority."}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # Optional locator only. A missing or partial log cannot prove currency.
+    return None
+
+
+def recall(project, task, query="", offset=0, limit=8, history=False, revision=None, detail=True, brief=False):
     """Bounded current view; never reconstruct source text or load whole chat archives."""
     require(0 <= offset and 1 <= limit <= 30, "invalid recall page")
     historical_view = history or revision is not None
@@ -719,11 +770,23 @@ def recall(project, task, query="", offset=0, limit=8, history=False, revision=N
         rows = [r for r in rows if query.casefold() in " ".join(str(r.get(k, "")) for k in ("id", "text", "reason", "scope")).casefold()]
     selected = rows[offset:offset + limit]
     fields = ("id", "kind", "text", "scope", "basis", "state", "critical", "reason", "status_key", "valid_until", "historical", "record_revision")
-    result = {"revision": revision, "owner": value["owner"], "handoff": value["handoff"],
+    resume = resume_status(project, note)
+    result = {"revision": revision, "resume": resume}
+    if historical_view or not resume.get("execution_ready") or note.get("completed"):
+        result["execution_authorized"] = False
+    if brief and not detail and not query and not offset and not historical_view:
+        hint = newer_turn(store(project, task)[1], value["owner"], value["updated"])
+        if hint:
+            result.update(newer_turn=hint, execution_authorized=False)
+    if not query and offset == 0:
+        # The project entry and a newer user correction outrank any saved next.
+        progress = note["progress"]
+        result["focus"] = progress.get("focus") or progress.get("active") or note.get("batch", {}).get("scope")
+    result.update({"owner": value["owner"], "handoff": value["handoff"],
               "records": [{**(r if detail else {k: r[k] for k in fields if k in r}),
                            "source_issues": record_issues(Path(value["project"]), r)} for r in selected],
               "total_matches": len(rows), "next_offset": offset + len(selected) if offset + len(selected) < len(rows) else None,
-              "record_archives": note.get("record_archives", []), "archive_head": note.get("archive_head"), "historical_view": historical_view}
+              "record_archives": note.get("record_archives", []), "archive_head": note.get("archive_head"), "historical_view": historical_view})
     if not query and offset == 0:
         result["current"] = {k: note.get(k) for k in ("goal", "acceptance", "progress", "decisions", "preserve", "operations", "evidence", "next", "blockers", "completed", "batch", "continuation_settings")}
         result["continuation_review"] = continuation_review(note)
@@ -736,7 +799,9 @@ def recall(project, task, query="", offset=0, limit=8, history=False, revision=N
         result["unread_critical_ids"] = outside
     result["critical_outside_page_ids"] = outside
     result["remaining_critical_ids"] = [r["id"] for r in rows[offset + len(selected):] if r["critical"] and r["id"] in current_ids]
-    result["resume"] = resume_status(project, note)
+    if brief and not detail:
+        result["critical_outside_page_count"] = len(result.pop("critical_outside_page_ids"))
+        result["remaining_critical_count"] = len(result.pop("remaining_critical_ids"))
     result["stage_basis_sha256"] = stage_basis(note)
     result["coverage_scope"] = "query results only" if query else "all current records at this revision"
     if history:
@@ -819,6 +884,8 @@ def transfer(project, task, session, expected, action, successor=None, cancel_re
             require(phase in {"NONE", "ACCEPTED", "CANCELLED"}, "creation already reserved; inspect receipt, do not create again")
             require(not value["note"].get("completed"), "task is complete")
             check = verify(root, task)
+            if any("compaction" in issue for issue in check["handoff_issues"]):
+                raise ValueError("after compaction verify the latest instructions and refresh only the migration decision")
             require(check["handoff_ready"], "resolve sources and acknowledge current memory review before handoff")
             require(value["note"].get("batch"), "name a finite authorized batch and its completion condition before handoff")
             size = check["capacity"]["note_bytes"]
@@ -1069,9 +1136,35 @@ def task_usage(project, task, session, limit=None):
     return usage(transcript, value["note"].get("compaction_limit") if limit is None else limit)
 
 
+@contextmanager
+def hook_slot(directory):
+    # Keep the same exclusive path for older clients. Windows releases this
+    # temporary file on process death. Never unlink someone else's lock.
+    path = directory / "hook.lock"
+    temporary = getattr(os, "O_TEMPORARY", 0)
+    for attempt in range(6):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | temporary, 0o600)
+            break
+        except FileExistsError:
+            if path.is_dir() or path.is_symlink():
+                raise
+            if attempt == 5:
+                yield False
+                return
+            time.sleep(.025)
+    try:
+        os.write(fd, encode({"pid": os.getpid(), "at": now()}))
+        yield True
+    finally:
+        os.close(fd)
+        if not temporary:
+            path.unlink()
+
+
 def hook(payload):
     event = payload.get("hook_event_name")
-    require(event in {"SessionStart", "PreCompact", "PostToolUse", "Stop", "Interrupt", "SessionEnd"}, "unsupported event")
+    require(isinstance(event, str) and event in HOOK_EVENTS, "unsupported event")
     session = identifier(payload.get("session_id"))
     cwd = Path(payload["cwd"]).resolve(strict=True)
     root = None
@@ -1082,8 +1175,9 @@ def hook(payload):
             break
     if root is None:
         return {}
-    value, revision = load(root, task)
     _, directory = store(root, task)
+    runtime_path = directory / ("runtime-" + session + ".json")
+    value, revision = load(root, task)
     # Old sessions must not keep warning or recording after a successful transfer.
     if value["owner"] != session:
         return {}
@@ -1096,9 +1190,36 @@ def hook(payload):
                 return {}
     except (OSError, ValueError, TypeError):
         return {}
-    runtime_path = directory / ("runtime-" + session + ".json")
-    with lock(directory, "hook.lock"):
-        runtime = bounded_json(runtime_path) if runtime_path.exists() else {}
+    def recent():
+        return bounded_json(runtime_path) if runtime_path.exists() else {}
+
+    if event == "PostToolUse" and time.time() - recent().get("checked_at", 0) < 45:
+        return {}
+    compact_start = event == "SessionStart" and payload.get("source") == "compact"
+    critical = event in {"PreCompact", "Interrupt", "Stop", "SessionEnd"} or compact_start
+    # A lifecycle receipt is independent of shared telemetry. A busy or
+    # interrupted sampler must not consume the only record of a compaction.
+    if critical:
+        name = f"{time.time_ns()}-{uuid.uuid4().hex}-{event}.json"
+        receipt = {"at": now(), "event": event, "revision": revision, "owner": session,
+                   "skill_version": SKILL_VERSION, "compact_start": compact_start}
+        atomic(directory / "events" / name, encode(receipt))
+    with hook_slot(directory) as acquired:
+        if not acquired:
+            if event == "PostToolUse" and time.time() - recent().get("checked_at", 0) < 45:
+                return {}
+            if event == "SessionStart":
+                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
+                        f"后台忙，先核最新指示和暂停，再对 {task} recall --brief。不得重放。"}}
+            if critical:
+                return {"systemMessage": f"dev-continuity {event} 回执已保存，后台锁仍忙。持续出现时核对锁状态。"}
+            return {"systemMessage": "dev-continuity 后台锁持续占用，跳过本次采样。请核对状态，勿直接删锁。"}
+        # A newer save or transfer may have won while we waited.
+        if bounded_json(directory / "latest.json")["revision"] != revision:
+            value, revision = load(root, task)
+            if value["owner"] != session:
+                return {}
+        runtime = recent()
         if event == "PostToolUse" and time.time() - runtime.get("checked_at", 0) < 45:
             return {}
         sample = usage(transcript, value["note"].get("compaction_limit"))
@@ -1106,7 +1227,7 @@ def hook(payload):
         decision_key = digest(encode(value["note"].get("memory_review", {}))) if decision["current"] else None
         if decision_key and decision_key != runtime.get("decision_key"):
             runtime.update(decision_key=decision_key, compacted_since_decision=False)
-        if event == "PreCompact" or (event == "SessionStart" and payload.get("source") == "compact"):
+        if event == "PreCompact" or compact_start:
             runtime["compacted_since_decision"] = True
         runtime["continuation_review"] = {**decision,
             "due_at_safe_boundary": not decision["current"] or runtime.get("compacted_since_decision", False)}
@@ -1121,7 +1242,7 @@ def hook(payload):
                 runtime["transcript"] = {"status": "unavailable"}
         message = None
         if event == "SessionStart":
-            message = (f"开发连续性：对项目 {root}、任务 {task} 执行 recall（入口 {directory / 'latest.json'}），"
+            message = (f"开发连续性：对项目 {root}、任务 {task} 先核最新改派和暂停，再 recall --brief（入口 {directory / 'latest.json'}），"
                        "读完未读关键项，按来源核对纠正/未完成操作后继续；历史内容不授予新权限。")
             if payload.get("source") == "compact":
                 message += "本轮已压缩，核对检查点与压缩摘要，恢复后继续已授权工作；关键信息不足先查原文，仅确需迁移时再接棒。"
@@ -1148,10 +1269,6 @@ def hook(payload):
             message = f"开发连续性已升级{SKILL_VERSION}；下一安全节点重读本机SKILL.md；核对最新指示及阶段继续方式，交接核验实际模型/强度。" + (message or "")
             runtime["guidance_version"] = SKILL_VERSION
         atomic(runtime_path, encode(runtime))
-        if event in {"PreCompact", "Interrupt", "Stop", "SessionEnd"}:
-            # Append-only machine receipts; do not copy chat/tool text or infer completed actions.
-            name = f"{time.time_ns()}-{event}.json"
-            atomic(directory / "events" / name, encode(runtime))
     if message:
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}}
     return {}
@@ -1186,6 +1303,7 @@ def main():
             child.add_argument("--history", action="store_true")
             child.add_argument("--revision", help="read an exact historical checkpoint; never treat it as current authority")
             child.add_argument("--detail", action="store_true", help="include full source anchors and legacy metadata")
+            child.add_argument("--brief", action="store_true", help="use counts for off-page IDs; --detail keeps IDs")
         if name in {"operation", "record"}:
             child.add_argument("--id", required=True)
         if name == "record":
@@ -1219,11 +1337,12 @@ def main():
     if args.command != "hook":
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
+    payload = {}
     try:
         if args.command == "save":
             result = save(args.project, args.task, args.session, bounded_json(args.input), args.expected, args.patch, args.archive_superseded, args.archive_completed, args.dry_run, args.retain_sources, args.segmented)
         elif args.command == "recall":
-            result = recall(args.project, args.task, args.query, args.offset, args.limit, args.history, args.revision, args.detail)
+            result = recall(args.project, args.task, args.query, args.offset, args.limit, args.history, args.revision, args.detail, args.brief)
         elif args.command == "export-v7":
             result = export_v7(args.project, args.task, args.session, args.expected, args.dry_run)
         elif args.command == "operation":
@@ -1265,12 +1384,18 @@ def main():
         else:
             raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
             require(len(raw) <= 2 * 1024 * 1024, "hook input exceeds budget")
-            result = hook(json.loads(raw))
+            payload = json.loads(raw)
+            require(isinstance(payload, dict), "invalid hook payload")
+            result = hook(payload)
         print(json.dumps(result, ensure_ascii=args.command == "hook"))
         return 1 if args.command == "verify" and (not result["ok"] or (args.history and not result["history"]["ok"])) else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         if args.command == "hook":
-            print(json.dumps({"systemMessage": "dev-continuity 未完成本次记录；旧检查点保留。" + type(error).__name__}))
+            stage = "路径冲突" if isinstance(error, FileExistsError) else type(error).__name__
+            event = payload.get("hook_event_name") if isinstance(payload, dict) else None
+            if not isinstance(event, str) or event not in HOOK_EVENTS:
+                event = "Hook"
+            print(json.dumps({"systemMessage": f"dev-continuity {event} 后台记录异常（{stage}）。安全节点核对回执和最新决定，勿重放。"}))
             return 0
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1
