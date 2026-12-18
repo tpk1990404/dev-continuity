@@ -8,6 +8,12 @@ dev-continuity is an independent community skill for long development tasks, int
 
 This is not an OpenAI product, infinite memory, a background agent, or a promise of uninterrupted execution.
 
+## What's new in 1.11.0
+
+Format 9 remembers compaction or two consecutive distinct high-usage samples for the current owner. At the next safe boundary, hand off before the next independent task when explicitly authorized and supported by the host. Deferring a decision no longer clears that signal. Pauses and existing reservations remain protected.
+
+Use `transfer --action prepare --review FILE` with the same complete memory_review patch to reserve once under the writer lock. The separate save and prepare commands remain available. The CLI cannot create host chats. No additional services, model calls, or storage migration are required.
+
 ## What's new in 1.10.1
 
 - Lifecycle events get a small independent receipt before sampling. Routine checks throttle before locking. Windows releases new hook locks when the process exits.
@@ -106,7 +112,7 @@ This is not an OpenAI product, infinite memory, a background agent, or a promise
 
 The checkpoint lock does not lock all application files. New Codex tasks require host tools and user authorization; the Python script cannot create conversations on its own.
 
-Codex already supports compaction and local memories. Memory generation happens in the background and can lag active work. This skill adds reviewable project state, user corrections, verification boundaries and non-repeatable operations. Continue in the same conversation when recovery works; conversation count is not a quality metric. See [official memory documentation](https://learn.chatgpt.com/docs/customization/memories) and [compaction guidance](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide).
+Codex already supports compaction and local memories. Memory generation happens in the background and can lag active work. This skill adds reviewable project state, user corrections, verification boundaries and non-repeatable operations. Resume the current step first. Hand off at the next eligible boundary. See [official memory documentation](https://learn.chatgpt.com/docs/customization/memories) and [compaction guidance](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide).
 
 ## Install
 
@@ -168,7 +174,7 @@ Data lives in the registered project's `.dev-continuity/`: immutable checkpoints
 
 For formats 7/8 the note limit is 48 KiB. Above 80%, a new handoff requires consolidation or a specific justification; above 95%, it is blocked to leave update headroom. Usage starts with a 256 KiB tail and expands to at most an 8 MiB range when needed, skipping large image/tool lines. Unknown reasons remain explicit and never imply low pressure. These reads do not add model calls.
 
-At 70%, save meaningful changes. At 80%, after compaction or at a batch transition, check recoverability at the next safe boundary and continue in the same conversation when it works. Evaluate handoff benefits at substantive stage boundaries and agreed review points, as well as on user request, host continuation problems or concrete recovery failures. Unknown usage does not imply spare capacity or justify migration. Use actual client samples rather than the model API's nominal window. `PreCompact` records machine state; semantic review still requires the agent.
+Save meaningful changes at 70% and check recovery at 80% or after compaction. A single estimate, repeated sample or unknown usage does not trigger a handoff. Never start a transfer from a pause, an undecided scope or an unconfirmed external operation.
 
 `verify --history` can report current state as valid while returning exit code 1 for missing historical originals. Smaller files do not establish net token or monetary savings.
 

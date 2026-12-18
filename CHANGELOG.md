@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.11.0 — 2026-12-18
+
+- 在格式 9 任务中，压缩事件或连续两个不同的高占用样本会留下当前负责人的交接提示。更新复核时间、暂缓决定或压缩后余量恢复，都不会让下个独立任务漏掉交接。
+- 等待决定和暂停时，保留原状态。当范围明确、入口有效且有独立的下一项工作时，优先在安全节点交接。同一活动批次只发一次专门提示。未获授权、工具不可用或外部动作仍在进行时继续保护原任务。
+- 新增 `transfer --action prepare --review FILE`，可将真实复核与唯一预约合并为一次操作。原有分步方式继续有效。已接手或取消的新版预约不能重用同一决定。
+- 沿用原有格式、来源检查、写入权和模型强度校验。无需迁移、安装依赖或新增后台任务。创建新对话仍须用户明确授权和宿主支持，脚本本身不在后台创建对话。
+
+### English
+
+Long sessions keep a handoff signal across deferrals. At an authorized, safe boundary, use one reviewed reservation before starting the next independent unit of work. Paused tasks stay paused. Existing transfers, model and effort checks, and the original step-by-step workflow remain supported.
+
 ## 1.10.1 — 2026-12-18
 
 - 普通采样在抢锁前先检查 45 秒间隔。压缩、停止、中断和退出独立保存最小回执，后台繁忙时短暂重试。Windows 新建的后台锁随进程退出释放。保留正式写入锁和旧锁，不自动删锁。

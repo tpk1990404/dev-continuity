@@ -133,6 +133,104 @@ class SegmentedTest(unittest.TestCase):
         log.write_bytes(log.read_bytes().replace(b'"id": "old"',b'"id": "other"'))
         self.assertNotIn("newer_turn",read())
 
+    def test_long_owner_survives_deferral_and_notifies_once_per_active_batch(self):
+        self.save({}, segmented=True)
+        self.review()
+        p = {"cwd": str(self.root), "session_id": "old", "transcript_path": str(self.root/"old.jsonl")}
+        def emit(event):
+            return str(c.hook({**p, "hook_event_name":event}))
+        def action():
+            return c.recall(self.root, "task", detail=False, brief=True).get("handoff_action")
+        self.assertIsNone(action())
+        emit("PreCompact")
+        self.assertIn("prepare", emit("SessionStart"))
+        self.assertNotIn("prepare", emit("SessionStart"))
+        note = c.load(self.root,"task")[0]["note"]
+        review = note["memory_review"]
+        review["continuation"].update(decision="defer", at=c.now(), reason="Waiting for the next deliverable.")
+        self.save({"memory_review":review})
+        self.assertNotIn("prepare",emit("SessionStart"))
+        self.assertEqual(action(),"prepare_at_boundary")
+        self.save({"resume":{**note["resume"],"state":"paused"}})
+        self.assertNotIn("prepare",emit("SessionStart"))
+        self.assertEqual(action(),"wait_scope")
+        result=c.save(self.root,"task","old",{"resume":note["resume"]},self.rev,patch=True)
+        self.rev=result["revision"]
+        self.assertEqual(result["handoff_action"],"prepare_at_boundary")
+        self.assertIn("prepare",emit("SessionStart"))
+        self.save({"batch":{**note["batch"],"id":"next"}})
+        self.assertIn("prepare",emit("SessionStart"))
+        self.assertNotIn("prepare",emit("SessionStart"))
+        self.save({"completed":True,"next":[]})
+        self.assertIsNone(action())
+
+    def test_review_reserves_once_and_does_not_bounce_to_another_owner(self):
+        self.save({},segmented=True)
+        self.review()
+        note=c.load(self.root,"task")[0]["note"]
+        patch={"memory_review":note["memory_review"]}
+        self.save({"memory_review":{}})
+        result=c.transfer(self.root,"task","old",self.rev,"prepare",review_patch=patch)
+        self.rev=result["revision"]
+        self.assertEqual(c.recall(self.root,"task",brief=True,detail=False)["handoff_action"],"resume_reservation")
+        with self.assertRaisesRegex(ValueError,"already reserved"):
+            c.transfer(self.root,"task","old",self.rev,"prepare",review_patch=patch)
+        for phase in ("target","release","accept"):
+            result=c.transfer(self.root,"task","new" if phase=="accept" else "old",self.rev,phase,successor="new")
+            self.rev=result["revision"]
+        self.assertFalse(c.verify(self.root,"task")["new_handoff_ready"])
+        with self.assertRaises(ValueError):
+            c.transfer(self.root,"task","new",self.rev,"prepare",review_patch=patch)
+        self.assertNotIn("handoff_action",c.recall(self.root,"task",brief=True,detail=False))
+
+    def test_combined_prepare_has_no_partial_write(self):
+        self.save({},segmented=True)
+        self.review()
+        original=c.load(self.root,"task")[0]["note"]["memory_review"]
+        for delta in ({"decision":"defer"},{"tools":"unknown"},{"context_sha256":"bad"}):
+            review={**original,"continuation":{**original["continuation"],**delta}}
+            with self.assertRaises(ValueError):
+                c.transfer(self.root,"task","old",self.rev,"prepare",review_patch={"memory_review":review})
+            self.assertEqual(c.load(self.root,"task")[1],self.rev)
+        with self.assertRaises(ValueError):
+            c.transfer(self.root,"task","old",self.rev,"prepare",review_patch={"memory_review":original,"next":[]})
+        self.assertEqual(c.load(self.root,"task")[1],self.rev)
+        self.save({"next":["changed"]})
+        with self.assertRaises(ValueError):
+            c.transfer(self.root,"task","old",self.rev,"prepare",review_patch={"memory_review":original})
+        self.assertEqual(c.load(self.root,"task")[1],self.rev)
+
+    def test_two_distinct_high_samples_not_cache_or_unknown(self):
+        self.save({},segmented=True)
+        self.review()
+        payload={"cwd":str(self.root),"session_id":"old","hook_event_name":"PostToolUse",
+                 "transcript_path":str(self.root/"old.jsonl")}
+        path=self.root/".dev-continuity/task/runtime-old.json"
+        def sample(stamp):
+            rt=c.bounded_json(path)
+            rt["checked_at"]=0
+            c.atomic(path,c.encode(rt))
+            data=({"status":"sample","timestamp":stamp,"remaining_percent_estimate":16,"basis":"test"}
+                  if stamp else {"status":"unknown","reason":"no sample"})
+            with patch.object(c,"usage",return_value=data):
+                return str(c.hook(payload))
+        for stamp in ("a","a",None,"b"):
+            self.assertNotIn("prepare --review", sample(stamp))
+        self.assertIn("prepare --review",sample("c"))
+        self.assertNotIn("prepare --review",sample("d"))
+
+    def test_cancel_does_not_reuse_migration_decision(self):
+        self.save({},segmented=True)
+        self.review()
+        prepared=c.transfer(self.root,"task","old",self.rev,"prepare")
+        (self.root/"failure.txt").write_text("confirmed creation failure",encoding="utf-8")
+        result=c.transfer(self.root,"task","old",prepared["revision"],"cancel",cancel_receipt="failure.txt")
+        self.rev=result["revision"]
+        with self.assertRaisesRegex(ValueError,"already used"):
+            c.transfer(self.root,"task","old",self.rev,"prepare")
+        self.review()
+        self.assertTrue(c.verify(self.root,"task")["new_handoff_ready"])
+
     def test_large_handoff_append_and_old_version_fence(self):
         self.save({"decisions": ["完整原话" * 1000] * 12}, segmented=True)
         self.assertGreater(c.note_bytes(c.load(self.root,"task")[0]["note"]), c.MAX_NOTE)

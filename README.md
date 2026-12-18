@@ -12,6 +12,12 @@
 
 > 社区独立项目，并非 OpenAI 官方产品。它改善可恢复性，不提供“无限记忆”，不保证每次压缩前都完成语义交接，也不保证应用退出后自动运行。
 
+## 1.11.0 更新
+
+长对话接棒提示会跨暂缓保留。阶段完成后，若授权、工具与安全条件齐全，在开始下一项独立工作前接棒。暂停、未决事项和正在执行的操作继续受保护。
+
+格式 9 可用 `transfer --action prepare --review FILE` 将已核实的复核与预约合并。保留旧用法，不增设后台服务，不自动创建对话。详见[使用与限制](dev-continuity/references/operations.md#一次接棒)。
+
 ## 1.10.1 更新
 
 - 后台忙时独立保存关键事件回执。普通采样先检查时间间隔。Windows 新建后台锁随进程退出释放。
@@ -104,7 +110,7 @@
 
 dev-continuity 将信息分成**当前必须知道的状态、按需查询的历史、可验证的原文**。当前记录保持有限，旧证据仍能找回。它适合跨多轮开发、复杂修复、任务恢复和交接；普通一步修改直接完成，不增加记录负担。
 
-Codex 已有原生压缩续跑与本地记忆；本地记忆在后台生成，可能滞后于活跃任务。本 Skill 补充当前项目的可核对状态、用户纠正、验证边界及不可重放操作。能在原对话可靠继续时就继续，新建对话数量不代表记忆质量。[官方本地记忆说明](https://learn.chatgpt.com/docs/customization/memories)、[官方压缩说明](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
+Codex 已有原生压缩续跑与本地记忆；本地记忆在后台生成，可能滞后于活跃任务。本 Skill 补充当前项目的可核对状态、用户纠正、验证边界及不可重放操作。先恢复当前步骤，再按交付节点衔接后续工作。[官方本地记忆说明](https://learn.chatgpt.com/docs/customization/memories)、[官方压缩说明](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
 
 ## 能力与边界
 
@@ -204,7 +210,7 @@ python3 install.py apply --file integration-plan.json
 
 Hooks必须在Codex中审查并信任才运行；CLI可用`/hooks`查看。安装器不修改信任数据库，不启用绕过信任选项，也不修改模型设置。[官方Hooks说明](https://learn.chatgpt.com/docs/hooks)
 
-`PreCompact`记录机器状态，不能代替代理及时保存目标和下一步。70%提示保存；80%、新压缩或批次切换提示下一安全节点核对记忆，恢复完整就原对话继续。实际阶段结束或约定复核节点到达时，主动判断接棒收益；用户要求、宿主续跑故障及具体恢复问题也触发判断。比例来自当前日志样本，不是准确压缩倒计时；unknown既不证明余量充足，也不单独触发迁移。API模型名义窗口不等于客户端实际容量。
+70% 提示保存，80% 或压缩后核对恢复内容。估算用量不能替代实际授权或安全判断。长任务到达可交付节点后，按[一次接棒](dev-continuity/references/operations.md#一次接棒)处理下一项独立工作。
 
 ## 数据与隐私
 
