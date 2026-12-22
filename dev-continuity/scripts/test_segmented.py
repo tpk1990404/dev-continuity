@@ -1,5 +1,7 @@
 """Format 9 regression scenarios. All writes use temporary projects."""
 import json
+import io
+import sys
 import subprocess
 import types
 import unittest
@@ -54,6 +56,79 @@ class SegmentedTest(unittest.TestCase):
         self.assertEqual(second["records"][0]["id"],"more")
         self.assertTrue(c.verify(self.root,"task")["integrity_ok"])
         self.assertFalse(c.verify(self.root,"task")["new_handoff_ready"])
+
+    def run_hook(self, data):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        return json.loads(subprocess.check_output([sys.executable, "-B", c.__file__, "hook"], input=raw))
+
+    def test_image_before_metadata_and_large_lifecycle_receipts(self):
+        self.save({}, segmented=True)
+        self.review()
+        _, d = c.store(self.root, "task")
+        payload = {"tool_response": [{"session_id":"wrong", "hook_event_name":"Stop",
+                                     "data": "data:image/png;base64," + "A" * (7 * 1024 * 1024)}],
+                   "cwd":str(self.root), "session_id":"old", "transcript_path":str(self.root/"old.jsonl")}
+        for event in ("PostToolUse", "PreCompact", "SessionStart", "Stop"):
+            out = self.run_hook({**payload, "source":"compact", "hook_event_name":event})
+            self.assertNotIn("systemMessage", out)
+            runtime = c.bounded_json(d/"runtime-old.json")
+            self.assertEqual(runtime["event"], event)
+            self.assertNotIn("base64", str(runtime))
+            if event != "PostToolUse":
+                self.assertTrue(runtime["handoff_due"])
+                self.assertEqual(len(list((d/"events").glob("*-"+event+".json"))), 1)
+            if event == "SessionStart":
+                self.assertIn("--brief", str(out))
+        self.assertEqual(c.load(self.root,"task")[1],self.rev)
+        self.assertEqual(c.recall(self.root,"task",brief=True,detail=False)["handoff_action"],"prepare_at_boundary")
+
+    def test_sample_warnings_are_local_and_never_mute_receipt_failures(self):
+        self.save({}, segmented=True)
+        self.review()
+        payload = {"cwd":str(self.root), "session_id":"old", "transcript_path":str(self.root/"old.jsonl")}
+        def send(event):
+            return c.hook({**payload, "hook_event_name":event})
+        with patch.object(c, "record_hook", side_effect=PermissionError("private-value")):
+            self.assertIn("权限", send("PostToolUse")["systemMessage"])
+            self.assertEqual(send("PostToolUse"), {})
+            for event in ("PreCompact","PreCompact","Stop","SessionEnd","Interrupt","SessionStart"):
+                self.assertIn(event, send(event)["systemMessage"])
+            with patch.object(c.time, "time", return_value=c.time.time()+301):
+                self.assertIn("权限", send("PostToolUse")["systemMessage"])
+        with patch.object(c, "record_hook", side_effect=FileNotFoundError()):
+            self.assertIn("路径", send("PostToolUse")["systemMessage"])
+        self.assertEqual(c.load(self.root,"task")[1],self.rev)
+
+    def test_only_metadata_survives_large_input(self):
+        data = {"tool_input": {"session_id":"wrong", "cwd":"bad"}, "hook_event_name":"PostToolUse",
+                "tool_response": ['图"\\\n' * 300000, {"source":"compact"}],
+                "cwd":str(self.root), "session_id":"old", "transcript_path":str(self.root/"old.jsonl")}
+        raw = json.dumps(data).encode()
+        self.assertEqual(c.read_hook(io.BytesIO(raw)), {k:v for k,v in data.items() if not k.startswith("tool_")})
+        with self.assertRaises(ValueError):
+            c.read_hook(io.BytesIO(raw[:-1]))
+
+    def test_split_escapes_utf8_and_budgets(self):
+        for value in ('\\u4e2d', '\\"', '图', '\\\\'):
+            for cut in range(1, len(value.encode())):
+                start = b'{"ignored":"'
+                raw = start + b'x'*(128*1024-len(start)-cut) + value.encode() + b'","session_id":"old"}'
+                self.assertEqual(c.read_hook(io.BytesIO(raw)), {"session_id":"old"})
+        with patch.object(c, "MAX_HOOK_INPUT", 128*1024):
+            with self.assertRaisesRegex(ValueError, "budget"):
+                c.read_hook(io.BytesIO(b' '*(128*1024)+b'{}'))
+        for raw in [b'{"cwd":"' + b'x'*200000 + b'"}',
+                    b'{"data":"' + b'x'*200000 + b'\\q"}', b' '*(2*1024*1024)+b'{}']:
+            with self.assertRaises(ValueError):
+                c.read_hook(io.BytesIO(raw))
+
+    def test_invalid_input_has_safe_reason(self):
+        for raw, reason in [(b'{"secret":"private-value"', "格式"), ({"hook_event_name":"Unknown"}, "事件"),
+                            ({"hook_event_name":"Stop","cwd":str(self.root),"session_id":"*"}, "身份")]:
+            out = self.run_hook(raw)["systemMessage"]
+            self.assertIn(reason, out)
+            self.assertNotIn("private-value", out)
+            self.assertNotIn("ValueError", out)
 
     def test_busy_hook_keeps_compaction_and_blocks_only_new_reservations(self):
         self.save({}, segmented=True)

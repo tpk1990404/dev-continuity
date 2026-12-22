@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.11.1 — 2026-12-22
+
+- 修复大图片或长工具输出超过 2 MiB 时，后台在识别事件前就返回通用 ValueError 的问题。大输入分块读取，跳过超长字符串正文，只将五个顶层字段交给事件处理逻辑。
+- 失败提示区分大小限制、格式、事件、身份、路径和读写问题。已验证负责人的普通采样遇到相同问题时，五分钟内合并提示。关键事件和身份无法核实的输入不按普通采样静默处理。
+- 沿用原检查点格式、主动交接时机、唯一预约和模型强度核验。无需迁移、改配置或增加模型调用。
+
+### English
+
+Large Hook payloads now use bounded, chunked input processing. Oversized strings are discarded before the final JSON decode. Only five top-level routing fields reach the handler. Repeated sampling warnings are limited per verified owner, while lifecycle failures remain visible. No checkpoint migration, new dependencies or model calls.
+
 ## 1.11.0 — 2026-12-18
 
 - 在格式 9 任务中，压缩事件或连续两个不同的高占用样本会留下当前负责人的交接提示。更新复核时间、暂缓决定或压缩后余量恢复，都不会让下个独立任务漏掉交接。

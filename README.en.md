@@ -8,6 +8,10 @@ dev-continuity is an independent community skill for long development tasks, int
 
 This is not an OpenAI product, infinite memory, a background agent, or a promise of uninterrupted execution.
 
+## What's new in 1.11.1
+
+Large image results no longer trip the old 2 MiB input limit. Hooks read large inputs in chunks, discard oversized strings and pass only five top-level fields to the handler. The input cap is 32 MiB with a separate limit of 2,097,152 characters after filtering. Repeated sampling warnings are grouped for verified owners. Lifecycle failures remain visible. No migration or configuration change is needed.
+
 ## What's new in 1.11.0
 
 Format 9 remembers compaction or two consecutive distinct high-usage samples for the current owner. At the next safe boundary, hand off before the next independent task when explicitly authorized and supported by the host. Deferring a decision no longer clears that signal. Pauses and existing reservations remain protected.

@@ -1,9 +1,11 @@
 """Local, opt-in development checkpoints. Python 3.11+, no network or dependencies."""
 import argparse
+import codecs
 from copy import deepcopy
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import io
 from itertools import chain
 import json
 import os
@@ -16,7 +18,8 @@ import uuid
 
 LEGACY_VERSION = 7  # Highest format understood by v1.8.3.
 VERSION = 9
-SKILL_VERSION = "1.11.0"
+SKILL_VERSION = "1.11.1"
+MAX_HOOK_INPUT = 32 * 1024 * 1024
 MAX_NOTE = 48 * 1024
 TAIL = 256 * 1024
 MAX_USAGE_SCAN = 8 * 1024 * 1024
@@ -1208,6 +1211,74 @@ def hook_slot(directory):
             path.unlink()
 
 
+def hook_envelope(stream):
+    # Drop oversized string bodies (images, tool output) in bounded chunks.
+    # json.loads still checks the object structure, including nested fields.
+    block = 128 * 1024
+    first = stream.read(block)
+    if len(first) < block:
+        return first
+    content = re.compile(r'(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+')
+    parts = io.StringIO()
+    total = 0
+    string = None
+    tail = ""
+    for chunk in codecs.iterdecode(chain([first], iter(lambda: stream.read(block), b"")), "utf-8-sig"):
+        total += len(chunk.encode("utf-8"))
+        require(total <= MAX_HOOK_INPUT, "hook input exceeds budget")
+        chunk, tail = tail + chunk, ""
+        pos = 0
+        while pos < len(chunk):
+            if string is None:
+                end = chunk.find('"', pos)
+                piece = chunk[pos:] if end < 0 else chunk[pos:end]
+                if end >= 0:
+                    string = ""
+                pos += len(piece) + 1
+            else:
+                end = content.match(chunk, pos).end()
+                if len(string) <= 65536:
+                    string += chunk[pos:end]
+                if end == len(chunk):
+                    break
+                if chunk[end] == "\\" and len(chunk) - end < 6:
+                    tail = chunk[end:]  # An escape can straddle two blocks.
+                    break
+                require(chunk[end] == '"', "invalid JSON string")
+                piece = '"' + string + '"' if len(string) <= 65536 else "[]"
+                string, pos = None, end + 1
+            parts.write(piece)
+            require(parts.tell() <= 2 * 1024 * 1024, "hook structure exceeds budget")
+    require(string is None, "incomplete JSON string")
+    return parts.getvalue()
+
+
+def read_hook(stream):
+    try:
+        data = json.loads(hook_envelope(stream))
+    except RecursionError:
+        raise ValueError("nested hook input") from None
+    require(isinstance(data, dict), "invalid hook payload")
+    fields = ("hook_event_name", "session_id", "cwd", "transcript_path", "source")
+    require(all(data.get(k) is None or isinstance(data[k], str) for k in fields), "invalid hook metadata")
+    return {k: data[k] for k in fields if k in data}
+
+
+def hook_problem(event, reason, directory=None, session=None):
+    # Rate-limit only a verified owner's noncritical tool sampling failures.
+    if event == "PostToolUse" and directory is not None:
+        marker = directory / ("sample-warning-" + session + ".json")
+        try:
+            last = bounded_json(marker) if marker.is_file() else {}
+            if last.get("reason") == reason and 0 <= time.time() - last["at"] < 300:
+                return {}
+            atomic(marker, encode({"at": time.time(), "reason": reason}))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # Never suppress the original warning when diagnostics fail.
+        return {"systemMessage": f"dev-continuity 采样跳过（{reason}），检查点未改动。"}
+    return {"systemMessage": f"dev-continuity {event} 记录异常（{reason}）。安全节点核对回执和最新决定，勿重放。"}
+
+
 def hook(payload):
     event = payload.get("hook_event_name")
     require(isinstance(event, str) and event in HOOK_EVENTS, "unsupported event")
@@ -1222,7 +1293,6 @@ def hook(payload):
     if root is None:
         return {}
     _, directory = store(root, task)
-    runtime_path = directory / ("runtime-" + session + ".json")
     value, revision = load(root, task)
     # Old sessions must not keep warning or recording after a successful transfer.
     if value["owner"] != session:
@@ -1236,6 +1306,17 @@ def hook(payload):
                 return {}
     except (OSError, ValueError, TypeError):
         return {}
+    try:
+        return record_hook(payload, root, task, directory, value, revision)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return hook_problem(event, hook_reason(error), directory, session)
+
+
+def record_hook(payload, root, task, directory, value, revision):
+    event = payload["hook_event_name"]
+    session = payload["session_id"]
+    runtime_path = directory / ("runtime-" + session + ".json")
+    transcript = payload["transcript_path"]
     def recent():
         return bounded_json(runtime_path) if runtime_path.exists() else {}
 
@@ -1259,7 +1340,7 @@ def hook(payload):
                         f"后台忙，先核最新指示和暂停，再对 {task} recall --brief。不得重放。"}}
             if critical:
                 return {"systemMessage": f"dev-continuity {event} 回执已保存，后台锁仍忙。持续出现时核对锁状态。"}
-            return {"systemMessage": "dev-continuity 后台锁持续占用，跳过本次采样。请核对状态，勿直接删锁。"}
+            return hook_problem(event, "后台锁忙", directory, session)
         # A newer save or transfer may have won while we waited.
         if bounded_json(directory / "latest.json")["revision"] != revision:
             value, revision = load(root, task)
@@ -1337,6 +1418,21 @@ def hook(payload):
     if message:
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": message}}
     return {}
+
+
+def hook_reason(error):
+    if isinstance(error, FileExistsError):
+        return "路径冲突"
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return "路径缺失或无效"
+    if isinstance(error, PermissionError):
+        return "读写权限不足"
+    if isinstance(error, OSError):
+        return "文件读写失败"
+    return {"hook input exceeds budget": "输入超过 32 MiB",
+            "hook structure exceeds budget": "精简后结构超限",
+            "unsupported event": "事件名缺失或不支持",
+            "invalid task/session ID": "任务或对话身份无效"}.get(str(error), "数据格式或校验异常")
 
 
 def main():
@@ -1451,20 +1547,16 @@ def main():
             require(args.transcript or all((args.project, args.task, args.session)), "project, task and session required")
             result = usage(args.transcript, args.limit) if args.transcript else task_usage(args.project, args.task, args.session, args.limit)
         else:
-            raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
-            require(len(raw) <= 2 * 1024 * 1024, "hook input exceeds budget")
-            payload = json.loads(raw)
-            require(isinstance(payload, dict), "invalid hook payload")
+            payload = read_hook(sys.stdin.buffer)
             result = hook(payload)
         print(json.dumps(result, ensure_ascii=args.command == "hook"))
         return 1 if args.command == "verify" and (not result["ok"] or (args.history and not result["history"]["ok"])) else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         if args.command == "hook":
-            stage = "路径冲突" if isinstance(error, FileExistsError) else type(error).__name__
-            event = payload.get("hook_event_name") if isinstance(payload, dict) else None
+            event = payload.get("hook_event_name")
             if not isinstance(event, str) or event not in HOOK_EVENTS:
                 event = "Hook"
-            print(json.dumps({"systemMessage": f"dev-continuity {event} 后台记录异常（{stage}）。安全节点核对回执和最新决定，勿重放。"}))
+            print(json.dumps(hook_problem(event, hook_reason(error))))
             return 0
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1
