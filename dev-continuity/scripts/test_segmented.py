@@ -200,6 +200,9 @@ class SegmentedTest(unittest.TestCase):
         append("user",None,0)
         append("assistant","commentary",1)
         self.assertNotIn("newer_turn",read())
+        self.assertEqual(read()["pending_request"]["request_at"],start.isoformat())
+        self.assertFalse(read()["execution_authorized"])
+        self.assertNotIn("private exchange",json.dumps(read()))
         append("assistant","final_answer",2)
         view=read()
         self.assertEqual(view["newer_turn"]["request_at"],start.isoformat())
@@ -207,6 +210,83 @@ class SegmentedTest(unittest.TestCase):
         self.assertFalse(view["execution_authorized"])
         log.write_bytes(log.read_bytes().replace(b'"id": "old"',b'"id": "other"'))
         self.assertNotIn("newer_turn",read())
+
+    def test_unanswered_request_survives_compaction_without_chat_text(self):
+        self.save({},segmented=True)
+        self.review()
+        path=self.root/"old.jsonl"
+        stamp=c.now()
+        with path.open("a",encoding="utf8") as f:
+            f.write(json.dumps({"type":"response_item","timestamp":stamp,"payload":{
+                "type":"message","role":"user","content":"private correction"}})+"\n")
+        p={"session_id":"old","transcript_path":str(path),"cwd":str(self.root)}
+        c.hook({**p,"hook_event_name":"PreCompact"})
+        with path.open("ab") as f:
+            f.write(b'x'*(4*c.TAIL+10)+b'\n')
+        c.hook({**p,"hook_event_name":"SessionStart","source":"compact"})
+        def read():
+            return c.recall(self.root,"task",brief=True,detail=False)
+        self.assertEqual(read()["pending_request"]["request_at"],stamp)
+        self.assertEqual(read()["handoff_action"],"wait_scope")
+        c.hook({**p,"hook_event_name":"PreCompact"})
+        c.hook({**p,"hook_event_name":"SessionStart","source":"compact"})
+        self.assertEqual(read()["pending_request"]["request_at"],stamp)
+        runtime=self.root/".dev-continuity/task/runtime-old.json"
+        self.assertNotIn("private correction",runtime.read_text(encoding="utf8"))
+        self.save({"next":["corrected"]})
+        self.assertNotIn("pending_request",read())
+
+    def test_same_batch_rearms_on_new_compaction_or_delivery_only(self):
+        self.save({},segmented=True)
+        self.review()
+        p={"session_id":"old","transcript_path":str(self.root/"old.jsonl"),"cwd":str(self.root)}
+        def start():
+            return str(c.hook({**p,"hook_event_name":"SessionStart","source":"compact"}))
+        for _ in range(2):
+            c.hook({**p,"hook_event_name":"PreCompact"})
+            self.assertIn("prepare --review",start())
+            self.assertNotIn("prepare --review",start())
+        self.save({"progress":{"active":"ordinary update"}})
+        self.assertNotIn("prepare --review",start())
+        batch=c.load(self.root,"task")[0]["note"]["batch"]
+        self.save({"batch":{**batch,"scope":"another independent deliverable"}})
+        self.assertIn("prepare --review",start())
+        self.assertNotIn("prepare --review",start())
+
+    def test_cancel_is_not_a_permanent_retry_or_a_new_permission(self):
+        self.save({},segmented=True)
+        self.review()
+        res=c.transfer(self.root,"task","old",self.rev,"prepare")
+        (self.root/"denied.txt").write_text("denied",encoding="utf8")
+        self.rev=c.transfer(self.root,"task","old",res["revision"],"cancel",cancel_receipt="denied.txt")["revision"]
+        p={"session_id":"old","transcript_path":str(self.root/"old.jsonl"),"cwd":str(self.root)}
+        def compact():
+            c.hook({**p,"hook_event_name":"PreCompact"})
+            return str(c.hook({**p,"hook_event_name":"SessionStart","source":"compact"}))
+        self.assertIn("交接受阻",compact())
+        self.assertNotIn("交接受阻",compact())
+        view=c.recall(self.root,"task",brief=True,detail=False)
+        self.assertEqual(view["handoff_action"],"review_blocker")
+        self.assertNotIn("prepare --review",compact())
+        self.review()
+        review=c.load(self.root,"task")[0]["note"]["memory_review"]
+        review["continuation"]["reason"]="New permission verified in user message xyz"
+        result=c.transfer(self.root,"task","old",self.rev,"prepare",review_patch={"memory_review":review})
+        self.assertNotEqual(result["handoff"]["request_id"],res["handoff"]["request_id"])
+
+    def test_settings_after_large_tool_output(self):
+        self.save({},segmented=True)
+        self.review()
+        _,d=c.store(self.root,"task")
+        path=self.root/"old.jsonl"
+        original=c.resolve_settings({},d,"old")[0]
+        with path.open("ab") as f:
+            f.write(b'{"type":"response_item","payload":"' + b'X'*(c.MAX_USAGE_SCAN+500) + b'"}\n')
+        self.assertEqual(c.resolve_settings({},d,"old")[0],original)
+        with path.open("ab") as f:
+            f.write(b'{"type":"turn_context","payload":{"effort":"unknown"}}\n')
+        with self.assertRaisesRegex(ValueError,"unknown effort"):
+            c.resolve_settings({},d,"old")
 
     def test_long_owner_survives_deferral_and_notifies_once_per_active_batch(self):
         self.save({}, segmented=True)
@@ -304,7 +384,29 @@ class SegmentedTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"already used"):
             c.transfer(self.root,"task","old",self.rev,"prepare")
         self.review()
+        self.assertFalse(c.verify(self.root,"task")["new_handoff_ready"])
+        with self.assertRaisesRegex(ValueError,"changed condition"):
+            c.transfer(self.root,"task","old",self.rev,"prepare")
+        review=c.load(self.root,"task")[0]["note"]["memory_review"]
+        review["continuation"]["reason"]="Creation outage resolved; checked status receipt"
+        self.save({"memory_review":review})
         self.assertTrue(c.verify(self.root,"task")["new_handoff_ready"])
+
+    def test_secondary_reader_cannot_act_on_owner_or_successor_hint(self):
+        self.save({},segmented=True)
+        self.review()
+        def read(session):
+            return c.recall(self.root,"task",brief=True,detail=False,session=session)
+        self.assertEqual(read("worker")["checkpoint_role"],"reader")
+        self.assertFalse(read("worker")["execution_authorized"])
+        res=c.transfer(self.root,"task","old",self.rev,"prepare")
+        res=c.transfer(self.root,"task","old",res["revision"],"target",successor="new")
+        self.assertNotIn("handoff_action",read("worker"))
+        self.assertEqual(read("new")["checkpoint_role"],"successor")
+        self.assertEqual(read("new")["handoff_action"],"resume_reservation")
+        self.assertFalse(read("new")["execution_authorized"])
+        self.assertEqual(read("old")["handoff_action"],"resume_reservation")
+        self.assertEqual(c.load(self.root,"task")[1],res["revision"])
 
     def test_large_handoff_append_and_old_version_fence(self):
         self.save({"decisions": ["完整原话" * 1000] * 12}, segmented=True)

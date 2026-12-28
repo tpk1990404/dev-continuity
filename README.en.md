@@ -8,6 +8,10 @@ dev-continuity is an independent community skill for long development tasks, int
 
 This is not an OpenAI product, infinite memory, a background agent, or a promise of uninterrupted execution.
 
+## What's new in 1.12.0
+
+Blocked handoffs retain one owner and a specific recovery condition. Compaction or a new deliverable can rearm the handoff reminder within one batch. Recovery can flag pending instructions, distinguish readers from successors and verify settings beyond large tool outputs. No migration, extra model calls or background polling. Thread creation requires explicit user permission and host support.
+
 ## What's new in 1.11.1
 
 Large image results no longer trip the old 2 MiB input limit. Hooks read large inputs in chunks, discard oversized strings and pass only five top-level fields to the handler. The input cap is 32 MiB with a separate limit of 2,097,152 characters after filtering. Repeated sampling warnings are grouped for verified owners. Lifecycle failures remain visible. No migration or configuration change is needed.

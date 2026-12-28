@@ -18,11 +18,12 @@ import uuid
 
 LEGACY_VERSION = 7  # Highest format understood by v1.8.3.
 VERSION = 9
-SKILL_VERSION = "1.11.1"
+SKILL_VERSION = "1.12.0"
 MAX_HOOK_INPUT = 32 * 1024 * 1024
 MAX_NOTE = 48 * 1024
 TAIL = 256 * 1024
 MAX_USAGE_SCAN = 8 * 1024 * 1024
+MAX_SETTINGS_SCAN = 64 * 1024 * 1024
 MAX_SOURCE = 16 * 1024
 MAX_BLOCKS = 512
 HOOK_EVENTS = {"SessionStart", "PreCompact", "PostToolUse", "Stop", "Interrupt", "SessionEnd"}
@@ -210,15 +211,27 @@ def handoff_action(value, resume, runtime=None):
         return "resume_reservation"
     if note.get("completed") or value["version"] != 9:
         return None
+    cancelled = value["handoff"]["phase"] == "CANCELLED"
     if runtime is None:
         _, directory = store(value["project"], value["task"])
         try:
             runtime = bounded_json(directory / ("runtime-" + identifier(value["owner"]) + ".json"))
         except (OSError, ValueError):
-            return None  # Optional telemetry must never break a save or recovery.
-    if not isinstance(runtime, dict) or not (runtime.get("handoff_due") or runtime.get("compacted_since_decision")):
+            runtime = {}  # A cancellation has its own durable receipt.
+    if not cancelled and not (isinstance(runtime, dict) and (runtime.get("handoff_due") or runtime.get("compacted_since_decision"))):
         return None
-    return "prepare_at_boundary" if resume.get("execution_ready") else "wait_scope"
+    if not resume.get("execution_ready"):
+        return "wait_scope"
+    decision = (note.get("memory_review") or {}).get("continuation") or {}
+    if cancelled and decision.get("decision") == "migrate":
+        handoff = value["handoff"]
+        if (decision.get("tools") == "available" and handoff.get("decision_sha256") != digest(encode(decision))
+                and handoff.get("cancelled_reason_sha256") != digest(encode(decision["reason"].strip()))
+                and continuation_review(note)["current"]):
+            return "prepare_at_boundary"
+    if cancelled or decision.get("decision") == "unavailable":
+        return "review_blocker"
+    return "prepare_at_boundary"
 
 
 def stage_basis(note):
@@ -621,7 +634,7 @@ def save(project, task, session, note, expected, patch=False, archive_superseded
     result = {"revision": revision, "task": task, "version": version, "note_bytes": size,
               "capacity_warning": size > (MAX_NOTE * MAX_BLOCKS if segmented else MAX_NOTE) * 0.8}
     # A scope change may arrive inside the 45-second Hook throttle window.
-    if any(note.get(k) != previous.get(k) for k in ("batch", "resume", "memory_review")):
+    if any(note.get(k) != previous.get(k) for k in ("goal", "batch", "resume", "memory_review")):
         action = handoff_action(value, resume_status(root, note))
         if action:
             result["handoff_action"] = action
@@ -716,6 +729,10 @@ def _verify_snapshot(project, task, value, revision, history=False):
                         break
         if not pending and decision["valid"] and value["handoff"].get("decision_sha256") == digest(encode(decision["decision"])):
             handoff_issues.append({"consumed": "a completed or cancelled reservation requires a new decision"})
+        if (value["handoff"]["phase"] == "CANCELLED" and decision["valid"]
+                and decision["decision"]["decision"] == "migrate"
+                and value["handoff"].get("cancelled_reason_sha256") == digest(encode(decision["decision"]["reason"].strip()))):
+            handoff_issues.append({"blocked": "check cancellation receipt and cite the changed condition before reserving again"})
     capacity_ready = value["version"] == 9 or within_handoff_limits(metrics["note_bytes"], value["note"])
     result = {"ok": not issues, "integrity_ok": integrity_ok, "resume": resume,
               "revision": revision, "issues": issues, "advisory": advisory,
@@ -752,11 +769,11 @@ def _verify_snapshot(project, task, value, revision, history=False):
     return result
 
 
-def newer_turn(directory, owner, updated):
-    """Locate a completed exchange after the checkpoint, without returning chat text."""
+def newer_turn(directory, owner, updated, transcript=None):
+    """Locate the latest request, including an unfinished turn. Never return chat text."""
     try:
-        runtime = bounded_json(directory / ("runtime-" + owner + ".json"))
-        with Path(runtime["transcript"]["path"]).open("rb") as stream:
+        runtime = {} if transcript else bounded_json(directory / ("runtime-" + owner + ".json"))
+        with Path(transcript or runtime["transcript"]["path"]).open("rb") as stream:
             if not owner_transcript(stream, owner):
                 return None
             start = max(0, stream.seek(0, 2) - 4 * TAIL)
@@ -774,15 +791,19 @@ def newer_turn(directory, owner, updated):
                 break
             if message.get("role") == "assistant" and message.get("phase") == "final_answer":
                 reply = item["timestamp"]
-            elif reply and message.get("role") == "user":
+            elif message.get("role") == "user":
                 return {"request_at": item["timestamp"], "reply_at": reply,
                         "instruction": "Check the newer request and outcome before using saved next. No new authority."}
+        pending = runtime.get("pending_request_at")
+        if pending and timestamp(pending) > timestamp(updated):
+            return {"request_at": pending, "reply_at": None,
+                    "instruction": "Check the request seen before compaction. No new authority."}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass  # Optional locator only. A missing or partial log cannot prove currency.
     return None
 
 
-def recall(project, task, query="", offset=0, limit=8, history=False, revision=None, detail=True, brief=False):
+def recall(project, task, query="", offset=0, limit=8, history=False, revision=None, detail=True, brief=False, session=None):
     """Bounded current view; never reconstruct source text or load whole chat archives."""
     require(0 <= offset and 1 <= limit <= 30, "invalid recall page")
     historical_view = history or revision is not None
@@ -807,13 +828,21 @@ def recall(project, task, query="", offset=0, limit=8, history=False, revision=N
     result = {"revision": revision, "resume": resume}
     if historical_view or not resume.get("execution_ready") or note.get("completed"):
         result["execution_authorized"] = False
+    observer = session is not None and session != value["owner"]
+    if observer:
+        result.update(checkpoint_role="successor" if session == value["handoff"].get("successor") and
+                      value["handoff"]["phase"] in {"TARGET_RECORDED", "RELEASED"} else "reader",
+                      execution_authorized=False)
     if brief and not detail and not query and not offset and not historical_view:
         hint = newer_turn(store(project, task)[1], value["owner"], value["updated"])
         if hint:
-            result.update(newer_turn=hint, execution_authorized=False)
+            result["newer_turn" if hint["reply_at"] else "pending_request"] = hint
+            result["execution_authorized"] = False
         action = handoff_action(value, resume)
-        if action:
+        if action and (not observer or result["checkpoint_role"] == "successor"):
             result["handoff_action"] = "wait_scope" if hint and action == "prepare_at_boundary" else action
+            if action == "review_blocker":
+                result["blocker_next_check"] = continuation_review(note)["next_check"]
     if not query and offset == 0:
         # The project entry and a newer user correction outrank any saved next.
         progress = note["progress"]
@@ -862,6 +891,23 @@ def owner_transcript(stream, session):
             and not (isinstance(source, dict) and "subagent" in source))
 
 
+def turn_records(stream):
+    """Search farther only at transfer time. Bound both lookback and split-line storage."""
+    end = stream.seek(0, 2)
+    floor = max(0, end - MAX_SETTINGS_SCAN)
+    suffix = b""
+    while end > floor:
+        start = max(floor, end - MAX_USAGE_SCAN)
+        stream.seek(start)
+        lines = stream.read(end - start).split(b"\n")
+        lines[-1] += suffix
+        suffix = lines.pop(0)[:MAX_USAGE_SCAN] if start else b""
+        for line in reversed(lines):
+            if b'"turn_context"' in line:
+                yield line.rstrip(b"\r")
+        end = start
+
+
 def resolve_settings(note, directory, session, transcript=None):
     """Resolve once at prepare; never treat missing evidence as a default choice."""
     explicit = note.get("continuation_settings", {})
@@ -878,17 +924,13 @@ def resolve_settings(note, directory, session, transcript=None):
     try:
         with Path(transcript).open("rb") as stream:
             require(owner_transcript(stream, session), "cannot inherit settings: transcript session mismatch")
-            stream.seek(0, 2)
-            start = max(0, stream.tell() - MAX_USAGE_SCAN)
-            stream.seek(start)
-            lines = stream.read(MAX_USAGE_SCAN).splitlines()
-        for line in reversed(lines[1:] if start else lines):
-            if b'"turn_context"' not in line:
-                continue
-            event = json.loads(line)
-            require(isinstance(event, dict), "cannot inherit settings: invalid turn event")
-            if event.get("type") != "turn_context":
-                continue
+            for line in turn_records(stream):
+                event = json.loads(line)
+                require(isinstance(event, dict), "cannot inherit settings: invalid turn event")
+                if event.get("type") == "turn_context":
+                    break
+            else:
+                raise ValueError("cannot inherit settings: no turn_context within bounded scan; verify the current owner's log")
             require(isinstance(event.get("payload"), dict), "cannot inherit settings: invalid turn payload")
             effort = event["payload"].get("effort")
             model = event["payload"].get("model")
@@ -904,7 +946,6 @@ def resolve_settings(note, directory, session, transcript=None):
             return resolved, source
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError("cannot inherit settings: transcript unavailable or malformed; verify the current owner's log") from error
-    raise ValueError("cannot inherit settings: no turn_context within bounded scan; verify the current owner's log")
 
 
 def transfer(project, task, session, expected, action, successor=None, cancel_receipt=None, transcript=None,
@@ -932,6 +973,8 @@ def transfer(project, task, session, expected, action, successor=None, cancel_re
             check = _verify_snapshot(root, task, value, revision)
             if any("consumed" in issue for issue in check["handoff_issues"]):
                 raise ValueError("migration decision already used; check the prior receipt and current instructions")
+            if any("blocked" in issue for issue in check["handoff_issues"]):
+                raise ValueError("check cancellation receipt and cite the changed condition before reserving again")
             if any("compaction" in issue for issue in check["handoff_issues"]):
                 raise ValueError("after compaction verify the latest instructions and refresh only the migration decision")
             require(check["handoff_ready"], "resolve sources and acknowledge current memory review before handoff")
@@ -997,6 +1040,10 @@ def transfer(project, task, session, expected, action, successor=None, cancel_re
             require(cancel_receipt, "record verified creation failure or successor cancellation first")
             receipt_hash = file_hash(root, cancel_receipt)
             handoff.update(phase="CANCELLED", cancellation={"path": cancel_receipt, "sha256": receipt_hash})
+            if value["version"] == 9:
+                decision = continuation_review(value["note"])["decision"]
+                if decision:
+                    handoff["cancelled_reason_sha256"] = digest(encode(decision["reason"].strip()))
         else:
             raise ValueError("unsupported transfer action")
         value["version"] = max(LEGACY_VERSION, value["version"])
@@ -1352,6 +1399,13 @@ def record_hook(payload, root, task, directory, value, revision):
         sample = usage(transcript, value["note"].get("compaction_limit"))
         decision = continuation_review(value["note"])
         # A fresh review clears the memory reminder, not the owner's long-session signal.
+        if event == "PreCompact":
+            runtime.pop("handoff_notified_stage", None)
+            hint = newer_turn(directory, session, value["updated"], transcript)
+            if hint and not hint["reply_at"]:
+                runtime["pending_request_at"] = hint["request_at"]
+            elif hint:
+                runtime.pop("pending_request_at", None)
         if runtime.get("compacted_since_decision") or event == "PreCompact" or compact_start:
             runtime["handoff_due"] = True
         if event == "PostToolUse":
@@ -1379,10 +1433,10 @@ def record_hook(payload, root, task, directory, value, revision):
                 runtime["transcript"] = {"status": "unavailable"}
         message = None
         if event == "SessionStart":
-            message = (f"任务 {task} 先核改派与暂停，再 recall --brief（{directory / 'latest.json'}）。"
-                       "读完关键项，核纠正和未完操作。历史不授权。")
+            message = (f"任务 {task} 先核本轮最新原话、暂停与改派，再 recall --brief（{directory / 'latest.json'}）。"
+                       "读完关键项，核未完操作。历史不授权。")
             if payload.get("source") == "compact":
-                message += "本轮已压缩，核对检查点与压缩摘要，恢复后继续已授权工作；关键信息不足先查原文，仅确需迁移时再接棒。"
+                message += "先补重要决定和未完成项，恢复后继续已授权工作。"
             runtime["warned_level"] = 0
         if event == "PostToolUse" and not value["note"].get("completed"):
             remaining = sample.get("remaining_percent_estimate", 100)
@@ -1398,13 +1452,25 @@ def record_hook(payload, root, task, directory, value, revision):
             runtime["unknown_reason"] = sample.get("reason") if sample["status"] == "unknown" else None
         stage = runtime["stage_review"]
         action = handoff_action(value, resume, runtime)
+        # Content edits and timestamps are not new deliveries. One cancellation
+        # keeps one notice across scope edits and repeated compact/restart pairs.
+        notice = event in {"SessionStart", "PostToolUse"}
+        delivery = digest(encode([value["note"].get("goal"), value["note"].get("batch"), resume.get("path")]))
         if action == "wait_scope":
-            runtime.pop("handoff_notified_batch", None)
-        if (event in {"SessionStart", "PostToolUse"} and action == "prepare_at_boundary"
-                and stage["batch_id"] and stage["batch_id"] != runtime.get("handoff_notified_batch")):
-            message = ("阶段复核：本段安全收尾后，若有独立下一项、明确建聊和执行授权、工具可用且无限制，"
-                       "同轮 prepare --review 并接棒，不再推迟。否则保留具体阻碍。" + (message or ""))
-            runtime["handoff_notified_batch"] = stage["batch_id"]
+            runtime.pop("handoff_notified_stage", None)
+        if action == "review_blocker":
+            blocker = value["handoff"].get("request_id") if value["handoff"]["phase"] == "CANCELLED" else delivery
+            if notice and runtime.get("blocker_notified") != blocker:
+                message = ("交接受阻：查原回执，向用户一次说明原因、保留进度及解除条件。条件未变不重试或重审，"
+                           "有新依据再核授权。" + (message or ""))
+                runtime["blocker_notified"] = blocker
+            if notice:
+                stage["notified"] = True
+        elif (notice and action == "prepare_at_boundary"
+                and stage["batch_id"] and delivery != runtime.get("handoff_notified_stage")):
+            message = ("阶段复核：本段收尾、独立下一项和建聊均获授权且可安全切换时，"
+                       "同轮 prepare --review 并接棒。否则记阻碍。" + (message or ""))
+            runtime["handoff_notified_stage"] = delivery
             stage["notified"] = True
         elif (event in {"SessionStart", "PostToolUse"} and stage["pending"] and not stage["notified"]
                 and value["handoff"]["phase"] in {"NONE", "ACCEPTED", "CANCELLED"}):
@@ -1458,6 +1524,7 @@ def main():
         if name == "verify":
             child.add_argument("--history", action="store_true", help="audit archived original anchors as well as current state")
         if name == "recall":
+            child.add_argument("--session", help="identify the reader without granting write authority")
             child.add_argument("--query", default="")
             child.add_argument("--offset", type=int, default=0)
             child.add_argument("--limit", type=int, default=8)
@@ -1504,7 +1571,8 @@ def main():
         if args.command == "save":
             result = save(args.project, args.task, args.session, bounded_json(args.input), args.expected, args.patch, args.archive_superseded, args.archive_completed, args.dry_run, args.retain_sources, args.segmented)
         elif args.command == "recall":
-            result = recall(args.project, args.task, args.query, args.offset, args.limit, args.history, args.revision, args.detail, args.brief)
+            result = recall(args.project, args.task, args.query, args.offset, args.limit, args.history, args.revision, args.detail, args.brief,
+                            args.session or os.environ.get("CODEX_THREAD_ID"))
         elif args.command == "export-v7":
             result = export_v7(args.project, args.task, args.session, args.expected, args.dry_run)
         elif args.command == "operation":

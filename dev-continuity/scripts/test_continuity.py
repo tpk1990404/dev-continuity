@@ -76,8 +76,9 @@ class ContinuityTest(unittest.TestCase):
                         stream.write(json.dumps({'type': 'turn_context', 'payload': []}) + '\n')
                 elif mode == "scan-limit":
                     with transcript.open("ab") as stream:
-                        stream.write(b' ' * (c.MAX_USAGE_SCAN + 1))
-                with self.assertRaisesRegex(ValueError, "cannot inherit settings"):
+                        stream.write(b' ' * 1025)
+                bound = 1024 if mode == "scan-limit" else c.MAX_SETTINGS_SCAN
+                with patch.object(c, "MAX_SETTINGS_SCAN", bound), self.assertRaisesRegex(ValueError, "cannot inherit settings"):
                     c.transfer(self.root, "task", "old", revision, "prepare")
                 self.assertEqual(c.load(self.root, "task")[1], revision)
 

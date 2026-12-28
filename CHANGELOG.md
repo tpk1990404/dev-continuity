@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.12.0 — 2026-12-28
+
+- 交接取消或工具受限后显示 review_blocker。给出具体解除条件，同一取消不因再次压缩而反复提醒。新增取消回执可识别只改时间的相同迁移理由。
+- 同一批次按实际交付范围、恢复路径变化或新压缩重新提示。普通进度更新不触发接棒。先核对暂停、授权和在途操作。
+- 恢复时定位还没最终答复的新请求，压缩前可保留时间线索，不复制聊天正文。命令行区分主账负责人、只读对话和待接棒者。
+- 仅在交接核验时按需分块回查最多 64 MiB，防止大图片挤出模型和强度记录。身份不符、设置未知时仍拒绝接管。
+- 继续使用格式 9 和原 Hook，无需迁移或新增依赖。创建与执行仍须用户授权及宿主允许。
+
+### English
+
+A failed handoff now points to its blocker. Fresh compaction or a changed delivery can rearm the reminder within the same batch. Recovery surfaces pending requests without copying message text, separates readers from successors, and checks model and effort beyond large tool outputs at transfer time. Existing reservations remain valid.
+
 ## 1.11.1 — 2026-12-22
 
 - 修复大图片或长工具输出超过 2 MiB 时，后台在识别事件前就返回通用 ValueError 的问题。大输入分块读取，跳过超长字符串正文，只将五个顶层字段交给事件处理逻辑。

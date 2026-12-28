@@ -2,7 +2,7 @@
 name: dev-continuity
 description: Maintain resumable development checkpoints, trace decisions to source records, and transfer unfinished work across conversations. Use for long development tasks, context pressure, interruption recovery, or handoff; skip routine one-step edits and unrelated questions.
 metadata:
-  version: "1.11.1"
+  version: "1.12.0"
 ---
 
 # 开发连续性
@@ -13,10 +13,10 @@ metadata:
 
 ## 日常恢复与推进
 
-1. 先核最新用户指示与项目权威入口，再用 scripts/continuity.py recall --brief。先看 resume 和 focus。若有 newer_turn，按时间核对后续用户原话和已交成果，避免重做。无提示不代表已同步。暂停、改派、纠正优先，review/paused 不执行旧 next。批次、重点与下一步冲突时先查原文，旧计划保留待办。固定 revision 按 next_offset 读完关键项，核完整目标、决定理由、验收、禁区、未完操作和下一步。历史不授予权限。同版不重复加载，跨压缩须核恢复内容。
+1. 先核最新用户指示与项目权威入口，再用 scripts/continuity.py recall --brief。先看 resume 和 focus。有 pending_request 或 newer_turn，先核原话、进行中改派与已交成果。无提示不代表已同步。暂停、改派、纠正优先，review/paused 不执行旧 next。批次、重点与下一步冲突时先查原文，旧计划保留待办。固定 revision 按 next_offset 读完关键项，核完整目标、决定理由、验收、禁区、未完操作和下一步。历史不授予权限。同版不重复加载，跨压缩须核恢复内容。
 2. 按模块用 recall --query，旧决定用 --history --query；record --id 查一条，--source-index N 取一个已核对非敏感原文片段。查询是子串匹配，优先 ID 或关键词；未命中先换相关关键词、查权威文档及必要原文，再判断是否缺依据，不能直接说“用户未做/规则未定”。冲突核对较新指示和当前现场。外部操作前用 operation --id 查当前与历史；未找到不授予权限。
 3. 按已授权有限批次推进，改派时同步 batch 范围及完成条件、progress 当前重点和 next。当前交付内有独立且已授权下一步就继续；人工、费用或新业务决定只暂停依赖动作。用户停止优先，不新增目标或无限找缺陷。
-4. 暂停、改派、重要纠正与授权变化优先更新项目原记录及恢复入口，旧 next 不得仍作为可执行指令；安全节点保存并回读确认。重要要求/纠正、取舍、完成/失败、阻塞或 next 实质变化后及时 save --patch；中断后在下一安全节点补齐，不等交接、不逐轮重存。同步核对 goal/progress/decisions/evidence/next，过时现状退出当前、历史保留。日常保存不刷新整套 memory_review；verify 用于必要审计或定位问题。
+4. 暂停、恢复、改派、纠正和授权变化，在下一实质动作前先记原话出处、边界和未完项，安全时更新入口并回读。需求入口和专项只在原有记录留增量与证据，主账仅 owner 写。reader 不接管，successor 先只读。重要要求/纠正、取舍、完成/失败、阻塞或 next 实质变化后及时 save --patch；中断后在下一安全节点补齐，不等交接、不逐轮重存。同步核对 goal/progress/decisions/evidence/next，过时现状退出当前、历史保留。日常保存不刷新整套 memory_review；verify 用于必要审计或定位问题。
 
 ## 保存什么，何时整理
 
@@ -30,9 +30,9 @@ critical 是本次恢复必读，含完整需求入口、权限、禁止、未�
 
 ## 阶段判断与可靠接棒
 
-70%提示保存，80%或压缩后核记忆。格式9在压缩或连续高占用后保留 handoff_action。prepare_at_boundary 表示本段交付、约定 next_check 到达或恢复失误修复后，在下一项独立工作开始前接棒，即使 batch.id 未变。不因单次比例、普通保存或恢复正常而切换或取消交接。确认遗漏或重放风险先停受影响动作，回查原文。
+70%提示保存，80%或压缩后核记忆。格式9在压缩或连续高占用后保留 handoff_action。prepare_at_boundary 表示本段交付、约定 next_check 到达或恢复失误修复后，在下一项独立工作开始前接棒，即使 batch.id 未变。不因单次比例、普通保存或恢复正常而切换或取消交接。新压缩、交付范围或恢复路径变化时重新核对。确认遗漏或重放风险先停受影响动作，回查原文。
 
-核最新原话、纠正、未完成、禁区和写入现场。wait_scope 时保留暂停或待定，按新指示更新入口，不能为交接解禁。下一步与建聊均有明确授权、工具可用、无在途写入及适用限制时，同轮执行下述接棒，不能只写 defer 或以还能继续为由顺延。否则复用 continuation 记录具体阻碍和解除条件，条件未变不反复问、不重复审。一旦解除即处理。临时限制查原话及后续解除依据，不自动扩大或解除。
+核最新原话、纠正、未完成、禁区和写入现场。wait_scope 时保留暂停或待定，按新指示更新入口，不能为交接解禁。下一步与建聊均有明确授权、工具可用、无在途写入及适用限制时，同轮执行下述接棒，不能只写 defer 或以还能继续为由顺延。review_blocker 先查失败回执，一次说明现状、缺口和解除方式。复用 continuation，条件未变不重问、重审或重试。用户新授权或条件变化须核原文，在 reason 指明新依据，能交接就按原流程执行。禁止绕过审批。临时限制查原话及后续解除依据，不自动扩大或解除。
 
 按[一次接棒](references/operations.md#一次接棒)执行。格式9复用有效审计，用 transfer --action prepare --review FILE 合并真实复核与预约。压缩前决定先核最新指示再更新。已有预约或 resume_reservation 只查原回执并续办。预约一次 → 登记真实目标 → 释放 → 接受并执行第一步。结果未知不重建。冻结当前 owner 同一条最新 turn_context 的 model/effort，按授权传递。accept 核对实际设置，不符或未知保持只读，重试同一预约。旧预约沿原策略。未接手并开始下一步不报交接成功。
 

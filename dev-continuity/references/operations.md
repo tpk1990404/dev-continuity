@@ -1,6 +1,6 @@
 # 操作参考
 
-1.10.1 用 `recall --brief` 首次读取当前页，再固定修订翻页。首屏可在身份匹配的负责人日志末尾最多 1 MiB 内查找保存后已完成的一轮对话。newer_turn 只给请求和答复时间，不输出聊天正文，不代替用户授权，不自动写入。日志不可用、分段或内容超出范围时可能没有提示，仍须核对最新指示。固定修订和历史查询不重复扫描。
+用 `recall --brief` 首次读取当前页，再固定修订翻页。首屏可在身份匹配的负责人日志末尾最多 1 MiB 内查找保存后的请求。pending_request 表示未找到对应最终答复，newer_turn 表示有答复。压缩前可保留尚未答复的请求时间。两者只给时间和核对提示，不输出聊天正文，不代替用户授权，不自动写入。日志不可用、分段或内容超出范围时可能没有提示，仍须核对最新指示。固定修订和历史查询不重复扫描。
 
 日常恢复优先用 `recall --brief`，按 `next_offset` 翻页至关键项读完。页外编号改用 `critical_outside_page_count` 和 `remaining_critical_count`，查询只覆盖命中项。省略 --brief 可查完整编号。focus 依次取 progress.focus、progress.active、批次范围，仅用于定位。先核最新用户指示与入口，暂停、入口不匹配或历史视图均不执行旧 next。
 
@@ -78,12 +78,20 @@ cost仅在审计/批次结束时按需运行，流式读取指定一个本地tra
 
 沿用45秒 PostToolUse 节流，Stop/PreCompact 等只记状态或回执，不强制产生新一轮；无新增 Hook、轮询、摘要调用或聊天扫描。runtime.continuation_review.due_at_safe_boundary 仍反映完整复核/压缩状态，不能当作反复提示或必须迁移的命令。自然语言 next_check 是否已到达、临时限制是否仍适用须由代理核对；提示不证明复核已经完成。安装不改项目检查点，已有 owner 会在后续可提示事件获知新指导。
 
+## 交接受阻与多对话
+
+同一批次也看目标、交付范围、验收条件、恢复路径和新的压缩事件。普通存档、入口内容更新和重读不会单独重发接棒提示。一次压缩前后共用一次提醒。持续受阻时优先看阻碍，不重复要求建聊。
+
+- 建聊被拒时先核查询结果。确认未建立才按下节取消，保留旧负责人。把当前进度、具体拒绝原因和解除条件一次告诉用户。结果未知时只查原预约。不得绕过审批。
+- review_blocker 表示先查回执和 blocker_next_check。原条件不变就沿用已有说明，只更新实质进度。出现新依据时核对用户原话、权限范围、当前角色和在途操作。在已有 continuation.reason 引用变化依据。核实可迁移后直接使用原 prepare --review，无需先写一次解除状态。格式 9 的新版取消记录保存原理由摘要，仅改时间而沿用原理由会被拒绝。文字变化不授予权限。旧取消回执保留原校验。
+- 命令行 recall 默认读 CODEX_THREAD_ID，也可用 --session 传实际对话 ID。reader 只读主账，需求入口在项目现有记录留用户决定与出处，专项只写获准范围的交件和未完事项。两者均不自行接管或重派，只有获准时才跨对话通知。successor 按原预约核验，接受前只读。缺少身份时核对 owner，不能凭提示取得权限。
+
 ## 一次接棒
 
-只有用户明确要求或有效的个人约定已授权自动接续同一目标时创建任务；无此授权交付 prompt 文件即可。Skill 自身不提供创建任务或外部操作的授权；项目与工具的更高优先级边界继续适用。
+仅在用户明确授权创建和执行、且宿主允许时创建任务；无此授权交付 prompt 文件即可。Skill 自身不提供创建任务或外部操作的授权；项目与工具的更高优先级边界继续适用。
 
 1. 在安全节点核实原文、当前范围、独立下一步、工具、创建和执行授权，查明在途或未知结果。格式9可将原本交给 save --patch 的完整 `{"memory_review":{...}}` 文件直接传入 `transfer --action prepare --review FILE`。只接受这一字段。保留真实的五项核对、critical_ids、basis_sha256、continuation.context_sha256 和当前 migrate 决定。校验和预约共用当前写入锁，失败不会单独发布复核。若已保存有效决定，仍用原 prepare。不要同时跑两条路径。成功后按返回的 request_id 及冻结设置执行下步。
-2. 用已有 create_thread：先 list_projects，遵守worktree/local规则、目录及设置继承授权。传递prepare返回的continuation_settings，不能直接传note历史字段。默认从当前owner的runtime.transcript.path读取最近同一条turn_context.model/effort，校验session_meta身份，最多读取尾部8 MiB；未登记路径时 prepare 可加 --transcript REAL_LOG。缺文件、身份不符、字段/格式未知或超界未找到均在预约前失败，不回退旧值。仅 for_session 对应当前owner的调整生效：部分调整继承另一项，完整指定或明确恢复默认可用用户依据；不支持的设置不能自动替换。handoff冻结值不在后续阶段重算；旧预约按原值完成。提示词携带短入口、request_id、批次及来源，要求先只读核对；未释放则READY并等旧任务消息，不fork整段聊天。
+2. 用已有 create_thread：先 list_projects，遵守worktree/local规则、目录及设置继承授权。传递prepare返回的continuation_settings，不能直接传note历史字段。默认从当前owner的runtime.transcript.path读取最近同一条turn_context.model/effort，校验session_meta身份，交接时按 8 MiB 分块回查，找到即停，最多 64 MiB。用量采样上限不变；未登记路径时 prepare 可加 --transcript REAL_LOG。缺文件、身份不符、字段/格式未知或超界未找到均在预约前失败，不回退旧值。仅 for_session 对应当前owner的调整生效：部分调整继承另一项，完整指定或明确恢复默认可用用户依据；不支持的设置不能自动替换。handoff冻结值不在后续阶段重算；旧预约按原值完成。提示词携带短入口、request_id、批次及来源，要求先只读核对；未释放则READY并等旧任务消息，不fork整段聊天。
 3. 调用返回真实 threadId 后 `transfer --action target --successor ID`。只有 clientThreadId 时等待解析；回执不明先查创建结果，禁止再次 create。失败记录保留，不自动清除预约。
 4. 确认旧任务代码/外部操作已停且现场仍匹配，`transfer --action release`；之后旧任务仅查询回执和发送交接消息，不再写本任务文件。用 `send_message_to_thread` 将 `request_id`、真实 successor ID、RELEASED revision 和无在途写入的说明发给刚创建的任务，明确“核验后 accept，立即继续，不等待用户回复”。消息失败先查投递/运行结果，不自动重复释放或创建。
 5. 新任务核对原目标、权限、文件和原文，确认旧 writer 已释放及无冲突，再 `transfer --action accept --session SUCCESSOR`。新policy4在bind前读取接棒方最近实际model/effort，与冻结值一致才接受；Hook尚未登记接棒日志时加 `--transcript SUCCESSOR_REAL_LOG`，校验该日志身份为SUCCESSOR。设置不符、未知或日志缺失则保留RELEASED与原owner，接棒方继续只读；纠正宿主设置并取得真实新日志证据后重试同一预约，禁止另建任务绕过。matched回执保留实际来源；明确恢复默认的空设置记explicit_defaults_requested，不冒充实际值已匹配。旧policy1/2/3预约按原策略完成；--transcript只允许prepare/accept，不能改冻结值。核对owner、request_id、ACCEPTED后执行next。工具不代替真实在途操作与项目writer核验，脚本不会修改宿主设置；不要让双方互等结束。
@@ -93,7 +101,7 @@ cost仅在审计/批次结束时按需运行，流式读取指定一个本地tra
 
 工具不可用/接续失败时，保留当前owner、预约及已有handoff-prompt；不要循环新建任务、启动调度器或假报成功。尚未预约且创建/投递工具缺失，记录unavailable与具体缺失能力、下次能力变化时复核，并简短告知用户。在原任务压缩恢复后继续独立事项；不重复搜索未变化的工具，必要时交付短正文。任务完整结束时保存 `"completed": true`，用户停止优先，不用Stop钩子强制续跑。
 
-格式9复用现有 Hook。发生压缩事件或连续两个不同的 PostToolUse 样本估算余量不高于 20% 时，当前负责人保留接棒提示。单个高样本、同样本重复、未知用量都不触发。旧版 compacted_since_decision 可沿用。当前首屏 recall --brief 和范围或决定变更的保存结果会给出 handoff_action。prepare_at_boundary 在本段成果可交付、下一项明确获准且能安全切换时执行。wait_scope 先核更新的原话或等待范围确认。resume_reservation 只处理原预约。新负责人不继承旧人的压力信号。
+格式9复用现有 Hook。发生压缩事件或连续两个不同的 PostToolUse 样本估算余量不高于 20% 时，当前负责人保留接棒提示。单个高样本、同样本重复、未知用量都不触发。旧版 compacted_since_decision 可沿用。当前首屏 recall --brief 和范围或决定变更的保存结果会给出 handoff_action。prepare_at_boundary 在本段成果可交付、下一项明确获准且能安全切换时执行。wait_scope 先核更新的原话或等待范围确认。resume_reservation 只处理原预约。review_blocker 先核阻碍和解除条件。新负责人不继承旧人的压力信号。
 
 提示不等于权限或已预约。没有 Hook 也按实际任务边界处理。等待决定、临时限制或工具受限时保留原因和具体解除条件。条件满足就在下一项工作前落实，不把能在原对话继续当成顺延理由。无需逐次刷新决定。新格式9预约记录所用决定摘要，取消或接受后再预约须有新的真实决定。仅完成记忆维护、没有独立下一步时不换对话。
 
